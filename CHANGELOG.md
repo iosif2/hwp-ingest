@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Stopped building wheels for Intel Macs (`x86_64-apple-darwin`). Releases after 0.2.0 ship macOS wheels for Apple silicon only; on an Intel Mac, `pip install` builds from the source distribution and needs a Rust toolchain.
+
 ### Fixed
 
 - On macOS, `font_dirs` and the bundled fallback font now take effect in PDF output. `rsvg-convert` picked fonts through CoreText there and ignored them. PDF conversion now runs it with `PANGOCAIRO_BACKEND=fc`, so some documents embed different fonts than before on macOS; set `PANGOCAIRO_BACKEND=coretext` to keep the old font selection.
