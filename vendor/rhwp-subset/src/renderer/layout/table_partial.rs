@@ -6237,6 +6237,7 @@ cell_y + pad_top + match cell.vertical_align {
                                                                 None,
                                                                 false,
                                                                 false,
+                                                                false,
                                                             ),
                                                         )
                                                     })
@@ -6265,6 +6266,7 @@ cell_y + pad_top + match cell.vertical_align {
                                                                 0.0,
                                                                 None,
                                                                 None,
+                                                                false,
                                                                 false,
                                                                 false,
                                                             ),

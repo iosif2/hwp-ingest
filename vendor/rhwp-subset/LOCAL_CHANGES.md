@@ -2,6 +2,37 @@
 
 This file records hwp-ingest-local changes applied after the recorded upstream import because vendor/rhwp-subset is a surgical source subset and does not carry upstream git history. Keep one reverse-chronological entry per hwp-ingest commit that changes upstream-derived source files.
 
+## 2026-12-22 — v0.9.3 resync: local patch inventory
+
+Status: current hwp-ingest-local delta against unmodified upstream v0.9.3 (`d29161a12171a8dab4982089752b25414fd2bd4f`). Production changes are about 140 lines plus `src/renderer/compat.rs`; everything else under `src/` and `crates/` is upstream. Supersedes the v0.8.7 inventory below.
+
+Retained:
+
+1. Hancom render compatibility shim — `src/renderer/compat.rs` (new, unchanged from the v0.8.7 tree), `LayoutEngine::{set_,}render_compatibility_options`, the `renders_outside_body` gate, the empty-anchor `raw_top` clamp and the Square `anchor_y` clamp in `src/renderer/layout.rs`, `body_flow_context` plumbing and the `compute_table_y_position` clamp in `src/renderer/layout/table_layout.rs`, `render_page_svg_native_with_compat` in `src/document_core/queries/rendering.rs` and `src/wasm_api.rs`, and `pub mod compat` in `src/renderer/mod.rs`. `compute_table_y_position` gained two callers in `src/renderer/layout/table_partial.rs` (nested tables, depth 1); they pass `body_flow_context = false`, which keeps the clamp off for them as before.
+2. `RenderCompatibilityOptions::omit_header_footer` — header/footer omission in `build_render_tree` (`src/renderer/layout.rs`), also used by the page text wrapper below.
+3. Paginator TAC remnant — `pre_table_end_line` in `src/renderer/pagination/engine.rs` does not force host text before a treat-as-char table when `vertical_offset > 0`. Upstream's code at this point is unchanged since v0.8.7.
+4. Page text wrapper — `DocumentCore::extract_page_text_native_with_compat` in `src/document_core/queries/rendering.rs`.
+5. Local regression tests for the above in `src/renderer/layout/tests.rs`, `src/renderer/pagination/tests.rs`, and `src/wasm_api/tests.rs`, plus the unit tests in `compat.rs`. The five `ColumnContent` initializers in the layout tests gained the seven fields upstream added to that struct, all as `Default::default()`.
+
+How it was ported: `rendering.rs`, `pagination/engine.rs`, and the three test files took a clean three-way merge from the v0.8.7 base. `layout.rs`, `table_layout.rs`, `mod.rs`, and `wasm_api.rs` conflicted and were re-applied by hand at the same logical points.
+
+Dropped because upstream v0.9.3 already contains an equivalent:
+
+- The CommonObjAttr flags write in `src/document_core/commands/table_ops.rs`. Upstream now patches the raw `FLAGS` field itself and only for the bits a call touches (upstream #7606, #6388), so the local whole-word write is gone. The compatibility regressions that needed the round trip pass without it.
+- The early `current_paper_width`/`current_body_area` set-and-restore in `build_render_tree`. Upstream now calls `prime_page_layout_env(layout)` at the top of `build_render_tree`, which sets the same state before headers and footers are laid out.
+
+Rendering delta to expect against the v0.8.7 baseline, from upstream layout changes and not from the local patches:
+
+- Overlap fixture (`tests/fixtures/tac-non-tac-table-overlap.hwp`): the native stale table top stays at y=124.61; the compat-stacked top moves from y=211.53 to y=220.33, still below the TAC table, which the layout reports at y=98.2 to 195.2; the content below both tables moves down 11.17px in native and compat alike.
+- TAC BehindText fixture (`tests/fixtures/tac-behindtext-table-flow.hwp`): the table's right edge prints as x=703.3733333333334 instead of 703.3733333333333, two inner row lines move by 0.33px, and the table bottom (y=238.05) and the following heading (y=277.12) are unchanged. Native and compat output are identical for this fixture, as before.
+- Font family fallback lists in SVG `font-family` attributes are longer.
+
+Verification: vendored unit tests run against a scratch copy with upstream test assets overlaid (the repo does not carry them): `cargo test --lib --features wasm-api -- renderer::compat:: hancom_render_compat tac_behindtext text_after_tac_behindtext rhwp_native_compat render_page_svg_native_with_compat omit_header extract_page_text_native_with_compat` — 13 passed.
+
+Files: `LOCAL_CHANGES.md`, `README.vendor.md`, `src/renderer/compat.rs`, `src/renderer/mod.rs`, `src/renderer/layout.rs`, `src/renderer/layout/table_layout.rs`, `src/renderer/layout/table_partial.rs`, `src/renderer/layout/tests.rs`, `src/renderer/pagination/engine.rs`, `src/renderer/pagination/tests.rs`, `src/document_core/queries/rendering.rs`, `src/wasm_api.rs`, `src/wasm_api/tests.rs`.
+
+Upstream sync: Drop items 1, 2, and 4 only if upstream exposes an equivalent transient render option; drop item 3 if upstream stops forcing host text before TAC tables with a vertical offset. Upstream v0.9.x computes empty-anchor float positions during typesetting (`paragraph_float_placements`), so check on the next resync whether the overlap fixture still needs the shim: render it native and compat and compare the non-TAC table top.
+
 ## 2026-12-22 — v0.9.3 resync: vendored manifest adaptation
 
 Status: hwp-ingest-local build adaptation of the unmodified v0.9.3 import (`d29161a12171a8dab4982089752b25414fd2bd4f`); no parser/layout/render source is changed. Supersedes the v0.8.7 manifest adaptation below.

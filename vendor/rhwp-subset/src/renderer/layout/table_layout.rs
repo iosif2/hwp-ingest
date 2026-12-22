@@ -367,6 +367,7 @@ fn stored_layout_relocated_empty_rowbreak_picture_resets_offset(
     relocated_page_ladder || same_page_stale_hwp5_picture
 }
 
+use super::super::compat::should_clamp_non_overlay_body_table_to_flow;
 use super::super::composer::effective_text_for_metrics;
 use super::super::{hwpunit_to_px, ShapeStyle};
 use super::border_rendering::{
@@ -4350,6 +4351,13 @@ impl LayoutEngine {
     ) -> f64 {
         // [#6929] 진입 시점의 단 상태 — 이후 이 함수가 자식을 붙이므로 먼저 찍어 둔다.
         let column_is_empty_on_entry = col_node.children.is_empty();
+        let body_flow_context = depth == 0
+            && table_meta.is_some()
+            && !matches!(
+                col_node.node_type,
+                RenderNodeType::Header | RenderNodeType::Footer | RenderNodeType::MasterPage
+            )
+            && self.is_body_flow_col_area(col_area);
         // 확정된 자식 원점으로 배치하면서 가용 높이만 이전 흐름 원점에서 재면,
         // 이미 들어가는 온전한 마지막 행에도 가짜 컷이 생긴다. 같은 부모 하단과
         // 확정 원점으로 viewport를 구성해 행 수용과 실제 배치가 함께 소비한다.
@@ -4463,6 +4471,7 @@ impl LayoutEngine {
                                 outer_host_stored_vpos_hu,
                                 allow_para_top_bleed,
                                 column_is_empty_on_entry,
+                                body_flow_context,
                             )
                         } else {
                             y_start
@@ -5076,6 +5085,7 @@ impl LayoutEngine {
                 outer_host_stored_vpos_hu,
                 allow_para_top_bleed,
                 column_is_empty_on_entry,
+                body_flow_context,
             );
             if depth > 0 && render_caption {
                 computed_y + top_caption_flow_extra(&table.caption, caption_height, caption_spacing)
@@ -8029,6 +8039,7 @@ impl LayoutEngine {
         // [#6929] 이 단(column)에 아직 아무것도 안 놓였나 — 공동 앵커 형제 쌓임과
         // 앵커 자신의 줄 예약을 가른다.
         column_is_empty: bool,
+        body_flow_context: bool,
     ) -> f64 {
         let table_treat_as_char = table.common.treat_as_char;
         let table_text_wrap = if depth == 0 {
@@ -8036,6 +8047,12 @@ impl LayoutEngine {
         } else {
             crate::model::shape::TextWrap::Square
         };
+        let compat_clamps_body_table = should_clamp_non_overlay_body_table_to_flow(
+            self.render_compatibility_options.get(),
+            &table.common,
+            depth,
+            body_flow_context,
+        );
 
         if depth == 0
             && !table_treat_as_char
@@ -8390,6 +8407,10 @@ impl LayoutEngine {
                         clamped
                     }
                 }
+            } else if compat_clamps_body_table
+                && matches!(table_text_wrap, crate::model::shape::TextWrap::TopAndBottom)
+            {
+                raw_y.max(y_start)
             } else {
                 raw_y
             }
