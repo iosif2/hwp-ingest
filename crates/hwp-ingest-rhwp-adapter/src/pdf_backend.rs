@@ -163,8 +163,15 @@ fn svgs_to_pdf_with_program(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    // The clock alone is not unique: concurrent conversions in one process can read the same
+    // timestamp, and the loser would then share (and later delete) the winner's workspace.
+    static WORKSPACE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = WORKSPACE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workspace = TempWorkspace {
-        path: env::temp_dir().join(format!("hwp-ingest-rsvg-{}-{nanos}", std::process::id())),
+        path: env::temp_dir().join(format!(
+            "hwp-ingest-rsvg-{}-{nanos}-{sequence}",
+            std::process::id()
+        )),
     };
     fs::create_dir(&workspace.path).map_err(|error| {
         RhwpAdapterError::Render(format!("failed to create rsvg-convert workspace: {error}"))
