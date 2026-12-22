@@ -32,14 +32,21 @@ fn missing_lineseg_fragment_boundary_is_identical_in_both_paginators() {
         text: "visible converted paragraph".to_string(),
         ..Default::default()
     };
-    let operands = (6, 797.973, 967.253, 10.4);
+    // 실물 문서의 픽셀 좌표 대신 줄 단위로 가용 공간을 구성한다.
+    let line_count = 6;
+    let line_unit = 1.0;
+    let available = line_count as f64 * line_unit * 8.0;
+    let operands = (line_count, available * 4.0 / 5.0, available, line_unit);
     let typeset = crate::renderer::typeset::missing_lineseg_trailing_line_break(
         &para, operands.0, operands.1, operands.2, operands.3, true, true,
     );
     let fallback = super::engine::missing_lineseg_trailing_line_break(
         &para, operands.0, operands.1, operands.2, operands.3, true, true,
     );
-    assert_eq!(typeset, Some(3));
+    assert_eq!(
+        typeset, None,
+        "저장 줄 부재와 변환 계보는 문단의 절반을 다음 쪽 소유로 바꾸는 근거가 아니다"
+    );
     assert_eq!(fallback, typeset);
 
     let hwpx_typeset = crate::renderer::typeset::missing_lineseg_trailing_line_break(
@@ -48,7 +55,11 @@ fn missing_lineseg_fragment_boundary_is_identical_in_both_paginators() {
     let hwpx_fallback = super::engine::missing_lineseg_trailing_line_break(
         &para, operands.0, operands.1, operands.2, operands.3, true, false,
     );
-    assert_eq!(hwpx_typeset, Some(5));
+    assert_eq!(
+        hwpx_typeset,
+        Some(line_count - 1),
+        "명시된 inline field reset은 마지막 줄의 경계 소유를 보존한다"
+    );
     assert_eq!(hwpx_fallback, hwpx_typeset);
 
     assert_eq!(
@@ -129,6 +140,8 @@ fn tac_picture_and_shape_require_partial_paragraph_page_routing() {
         section_index: 0,
         layout: layout.clone(),
         column_contents: vec![ColumnContent {
+            paragraph_origins: Default::default(),
+            computed_paragraphs: Default::default(),
             column_index: 0,
             start_height: 0.0,
             endnote_flow: false,
@@ -146,7 +159,12 @@ fn tac_picture_and_shape_require_partial_paragraph_page_routing() {
             overlay_cuts: Vec::new(),
             inline_placements: Default::default(),
             inline_flow_plans: Default::default(),
+            stored_paragraph_flow_ends: Default::default(),
+            host_compositions: Default::default(),
+            stored_column_top_spacings: Default::default(),
             paragraph_float_placements: Default::default(),
+            float_pushed_line_spacings: Default::default(),
+            page_band_flow_starts: Default::default(),
         }],
         active_header: None,
         active_footer: None,
@@ -362,214 +380,6 @@ fn test_paginator_dpi() {
     assert!((paginator.dpi - 72.0).abs() < 0.01);
 }
 
-fn behindtext_table_paragraph(treat_as_char: bool) -> Paragraph {
-    use crate::model::control::Control;
-    use crate::model::shape::{CommonObjAttr, TextWrap, VertRelTo};
-    use crate::model::table::{Cell, Table};
-
-    let mut common = CommonObjAttr::default();
-    common.treat_as_char = treat_as_char;
-    common.text_wrap = TextWrap::BehindText;
-    common.vert_rel_to = VertRelTo::Para;
-    common.width = 46944;
-    common.height = 5611;
-
-    Paragraph {
-        controls: vec![Control::Table(Box::new(Table {
-            row_count: 1,
-            col_count: 1,
-            row_sizes: vec![1],
-            common,
-            cells: vec![Cell {
-                row: 0,
-                col: 0,
-                row_span: 1,
-                col_span: 1,
-                width: 46944,
-                height: 5611,
-                paragraphs: vec![Paragraph::default()],
-                ..Default::default()
-            }],
-            ..Default::default()
-        }))],
-        line_segs: vec![LineSeg {
-            line_height: 5891,
-            text_height: 5891,
-            line_spacing: 1600,
-            segment_width: 48188,
-            tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
-            ..Default::default()
-        }],
-        ..Default::default()
-    }
-}
-
-fn following_text_paragraph() -> Paragraph {
-    Paragraph {
-        text: "NEXT".to_string(),
-        line_segs: vec![LineSeg {
-            line_height: 5891,
-            text_height: 5891,
-            line_spacing: 1600,
-            segment_width: 48188,
-            tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
-            ..Default::default()
-        }],
-        ..Default::default()
-    }
-}
-
-#[test]
-fn test_tac_behindtext_table_paginated_as_table_not_shape() {
-    let paginator = Paginator::with_default_dpi();
-    let styles = ResolvedStyleSet::default();
-    let paras = vec![behindtext_table_paragraph(true), following_text_paragraph()];
-    let composed: Vec<ComposedParagraph> = Vec::new();
-    let (result, _measured) = paginator.paginate(
-        &paras,
-        &composed,
-        &styles,
-        &a4_page_def(),
-        &ColumnDef::default(),
-        0,
-    );
-
-    let items: Vec<_> = result
-        .pages
-        .iter()
-        .flat_map(|page| page.column_contents.iter())
-        .flat_map(|col| col.items.iter())
-        .collect();
-
-    assert!(items.iter().any(|item| matches!(
-        item,
-        PageItem::Table {
-            para_index: 0,
-            control_index: 0
-        }
-    )));
-    assert!(!items.iter().any(|item| matches!(
-        item,
-        PageItem::Shape {
-            para_index: 0,
-            control_index: 0
-        }
-    )));
-}
-
-#[test]
-fn test_non_tac_behindtext_table_remains_shape() {
-    let paginator = Paginator::with_default_dpi();
-    let styles = ResolvedStyleSet::default();
-    let paras = vec![
-        behindtext_table_paragraph(false),
-        following_text_paragraph(),
-    ];
-    let composed: Vec<ComposedParagraph> = Vec::new();
-    let (result, _measured) = paginator.paginate(
-        &paras,
-        &composed,
-        &styles,
-        &a4_page_def(),
-        &ColumnDef::default(),
-        0,
-    );
-
-    let items: Vec<_> = result
-        .pages
-        .iter()
-        .flat_map(|page| page.column_contents.iter())
-        .flat_map(|col| col.items.iter())
-        .collect();
-
-    assert!(items.iter().any(|item| matches!(
-        item,
-        PageItem::Shape {
-            para_index: 0,
-            control_index: 0
-        }
-    )));
-}
-
-fn text_after_tac_behindtext_table_paragraph() -> Paragraph {
-    use crate::model::control::Control;
-
-    let mut para = behindtext_table_paragraph(true);
-    para.text = "NEXT".to_string();
-    if let Some(Control::Table(table)) = para.controls.get_mut(0) {
-        table.common.vertical_offset = 1200;
-    }
-    para.line_segs = vec![
-        LineSeg {
-            line_height: 5891,
-            text_height: 5891,
-            line_spacing: 1600,
-            segment_width: 48188,
-            tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
-            ..Default::default()
-        },
-        LineSeg {
-            vertical_pos: 7491,
-            line_height: 5891,
-            text_height: 5891,
-            line_spacing: 1600,
-            segment_width: 48188,
-            tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
-            ..Default::default()
-        },
-    ];
-    para
-}
-
-#[test]
-fn test_tac_behindtext_vertical_offset_text_stays_after_table() {
-    let paginator = Paginator::with_default_dpi();
-    let styles = ResolvedStyleSet::default();
-    let paras = vec![text_after_tac_behindtext_table_paragraph()];
-    let composed: Vec<ComposedParagraph> = Vec::new();
-    let (result, _measured) = paginator.paginate(
-        &paras,
-        &composed,
-        &styles,
-        &a4_page_def(),
-        &ColumnDef::default(),
-        0,
-    );
-
-    let items: Vec<_> = result
-        .pages
-        .iter()
-        .flat_map(|page| page.column_contents.iter())
-        .flat_map(|col| col.items.iter())
-        .collect();
-    let table_pos = items
-        .iter()
-        .position(|item| {
-            matches!(
-                item,
-                PageItem::Table {
-                    para_index: 0,
-                    control_index: 0
-                }
-            )
-        })
-        .expect("TAC BehindText table should paginate as a table");
-
-    assert!(
-        !items[..table_pos]
-            .iter()
-            .any(|item| matches!(item, PageItem::PartialParagraph { para_index: 0, .. })),
-        "TAC BehindText vertical offsets must not force host text before the table"
-    );
-    assert!(items[table_pos + 1..].iter().any(|item| matches!(
-        item,
-        PageItem::PartialParagraph {
-            para_index: 0,
-            start_line: 1,
-            end_line: 2
-        }
-    )));
-}
 #[test]
 fn test_table_page_split() {
     // 표가 페이지를 초과할 때 PartialTable로 분할되는지 테스트

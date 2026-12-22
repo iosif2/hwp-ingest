@@ -1,6 +1,7 @@
 //! Document format conversion command adapters.
 
 use std::fs;
+use std::io::Write;
 use std::process;
 
 use rhwp::provenance;
@@ -11,8 +12,16 @@ use crate::{
     verification_exit_code, ConversionVerifyOptions, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
 };
 
-fn parse_conversion_verify_args(
-    args: &[String],
+/// 저장 완료 정보는 암호화 버퍼 대신 실제로 쓴 파일에서 얻는다. 같은 열린
+/// 핸들을 조회해 경로 재조회 경쟁을 피하고, metadata 실패를 0바이트 성공으로 숨기지 않는다.
+fn write_document_export(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<usize> {
+    let mut output = fs::File::create(path)?;
+    output.write_all(bytes)?;
+    Ok(output.metadata()?.len() as usize)
+}
+
+fn parse_conversion_verify_args<'a>(
+    args: impl IntoIterator<Item = &'a String>,
     usage: &str,
     min_positionals: usize,
     max_positionals: usize,
@@ -129,7 +138,7 @@ pub(crate) fn extract_pages(args: &[String]) -> i32 {
     }
 
     let (Some(input), Some(output)) = (input, output) else {
-        eprintln!("사용법: rhwp extract-pages <입력> <출력.hwp> --from N --to M [--json]");
+        eprintln!("사용법: rhwp extract-pages <입력> <출력.hwp|.hwpx> --from N --to M [--json]");
         return EXIT_USAGE;
     };
     let from = from.unwrap_or(1);
@@ -149,6 +158,7 @@ pub(crate) fn extract_pages(args: &[String]) -> i32 {
         Ok(d) => d,
         Err(e) => return e.report(),
     };
+    let sections_before = doc.document().sections.len();
     let report = match doc.extract_page_range(from, to) {
         Ok(r) => r,
         Err(e) => {
@@ -156,10 +166,12 @@ pub(crate) fn extract_pages(args: &[String]) -> i32 {
             return EXIT_RUNTIME;
         }
     };
-    let bytes = match doc.export_hwp_with_adapter() {
+    let format = super::edit::runtime::edit_output_format(&data, Some(output));
+    let sections_after = doc.document().sections.len();
+    let bytes = match super::edit::runtime::edit_serialize(&mut doc, format) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("오류: HWP 직렬화 실패 - {e}");
+            eprintln!("오류: 문서 직렬화 실패 - {e}");
             return EXIT_RUNTIME;
         }
     };
@@ -178,6 +190,9 @@ pub(crate) fn extract_pages(args: &[String]) -> i32 {
                     "output": output,
                     "from": from,
                     "to": to,
+                    "outputFormat": format.label(),
+                    "sectionsBefore": sections_before,
+                    "sectionsAfter": sections_after,
                     "pagesBefore": report.pages_before,
                     "pagesAfter": report.pages_after,
                     "paragraphsKept": report.kept,
@@ -308,14 +323,8 @@ pub(crate) fn convert_hwp(args: &[String]) -> i32 {
         None => export_snapshot.serialize(),
     };
     match serialized {
-        Ok(bytes) => match fs::write(output_path, &bytes) {
-            Ok(_) => {
-                // Report the persisted artifact, never a value derived from the
-                // password-bearing serialization buffer. A successful write
-                // makes this metadata the authoritative public byte count.
-                let persisted_bytes_len = fs::metadata(output_path)
-                    .map(|metadata| metadata.len() as usize)
-                    .unwrap_or_default();
+        Ok(bytes) => match write_document_export(std::path::Path::new(output_path), &bytes) {
+            Ok(persisted_bytes_len) => {
                 if !json_mode {
                     println!(
                         "저장 완료: {} ({}KB)",
@@ -327,15 +336,12 @@ pub(crate) fn convert_hwp(args: &[String]) -> i32 {
                 let mut verify_pages_report = serde_json::Value::Null;
                 let mut exit_code = EXIT_OK;
                 if verify_options.enabled() {
-                    let reloaded = match output_password.as_deref() {
-                        Some(password) => rhwp::wasm_api::HwpDocument::from_bytes_with_password(
-                            &bytes,
-                            password.as_bytes(),
-                        ),
-                        None => rhwp::wasm_api::HwpDocument::from_bytes(&bytes),
-                    };
-                    let reloaded = match reloaded {
-                        Ok(d) => d,
+                    let mut reloaded =
+                        rhwp::wasm_api::HwpDocument::from(rhwp::DocumentCore::new_empty());
+                    let opened =
+                        reloaded.load_bytes(&bytes, output_password.as_deref().map(str::as_bytes));
+                    match opened {
+                        Ok(()) => {}
                         Err(e) => {
                             eprintln!("검증 실패: 저장된 HWP 재파싱 실패 - {}", e);
                             process::exit(verify_reparse_failed_exit_code(verify_options));
@@ -372,7 +378,7 @@ pub(crate) fn convert_hwp(args: &[String]) -> i32 {
                         let expected = verify_expected
                             .as_ref()
                             .expect("verify expected snapshot must exist");
-                        let diff = rhwp::serializer::hwpx::roundtrip::diff_documents(
+                        let diff = rhwp::serializer::hwpx::roundtrip::diff_exported_hwp_documents(
                             expected,
                             reloaded.document(),
                         );
@@ -430,9 +436,10 @@ pub(crate) fn convert_hwp(args: &[String]) -> i32 {
 /// `export_hwpx_native()` 로 HWPX(ZIP) 직렬화한다. `convert`(배포용 해제 → .hwp 출력)와
 /// 별개의 포맷 변환 명령. 출력 생략 시 입력과 같은 폴더에 `<stem>.hwpx`.
 pub(crate) fn export_hwpx(args: &[String]) -> i32 {
+    let recover_alpha = args.iter().any(|arg| arg == "--recover-legacy-alpha");
     let (positionals, verify_options) = match parse_conversion_verify_args(
-        args,
-        "rhwp export-hwpx <입력.hwp|입력.hwpx> [출력.hwpx] [--verify] [--verify-pages] [--json]",
+        args.iter().filter(|arg| arg.as_str() != "--recover-legacy-alpha"),
+        "rhwp export-hwpx <입력.hwp|입력.hwpx> [출력.hwpx] [--recover-legacy-alpha] [--verify] [--verify-pages] [--json]",
         1,
         2,
         true,
@@ -459,7 +466,7 @@ pub(crate) fn export_hwpx(args: &[String]) -> i32 {
             output_path.display()
         );
     }
-    if output_path == input_path {
+    if paths_refer_to_same_file(input_path, &output_path) {
         eprintln!("오류: 입력과 출력 경로가 같습니다. 원본을 덮어쓰지 않습니다.");
         return EXIT_USAGE;
     }
@@ -477,7 +484,19 @@ pub(crate) fn export_hwpx(args: &[String]) -> i32 {
     };
     let source_format = rhwp::parser::detect_format(&data);
 
-    let doc = match load_document(&data) {
+    let loaded = if recover_alpha {
+        if source_format != rhwp::parser::FileFormat::Hwpx {
+            eprintln!("--recover-legacy-alpha에는 구버전 rhwp가 저장한 HWPX 입력이 필요합니다.");
+            return EXIT_USAGE;
+        }
+        let password = crate::cli_password();
+        rhwp::DocumentCore::from_legacy_rhwp_hwpx(&data, password.as_deref().map(str::as_bytes))
+            .map(rhwp::wasm_api::HwpDocument::from)
+            .map_err(|error| crate::classify_hwp_error(&error.to_string()))
+    } else {
+        load_document(&data)
+    };
+    let doc = match loaded {
         Ok(d) => d,
         Err(e) => return e.report(),
     };
@@ -518,28 +537,25 @@ pub(crate) fn export_hwpx(args: &[String]) -> i32 {
         None => doc.export_hwpx_native(),
     };
     match serialized {
-        Ok(bytes) => match fs::write(&output_path, &bytes) {
-            Ok(_) => {
+        Ok(bytes) => match write_document_export(&output_path, &bytes) {
+            Ok(persisted_bytes_len) => {
                 if !json_mode {
                     println!(
                         "저장 완료: {} ({}KB)",
                         output_path.display(),
-                        bytes.len() / 1024
+                        persisted_bytes_len / 1024
                     );
                 }
                 let mut verify_report = serde_json::Value::Null;
                 let mut verify_pages_report = serde_json::Value::Null;
                 let mut exit_code = EXIT_OK;
                 if verify_options.enabled() {
-                    let reloaded = match output_password.as_deref() {
-                        Some(password) => rhwp::wasm_api::HwpDocument::from_bytes_with_password(
-                            &bytes,
-                            password.as_bytes(),
-                        ),
-                        None => rhwp::wasm_api::HwpDocument::from_bytes(&bytes),
-                    };
-                    let reloaded = match reloaded {
-                        Ok(d) => d,
+                    let mut reloaded =
+                        rhwp::wasm_api::HwpDocument::from(rhwp::DocumentCore::new_empty());
+                    let opened =
+                        reloaded.load_bytes(&bytes, output_password.as_deref().map(str::as_bytes));
+                    match opened {
+                        Ok(()) => {}
                         Err(e) => {
                             // 재파싱 실패는 판정 불가 — JSON 모드에서도 stdout 을 비운다.
                             eprintln!("검증 실패: 저장된 HWPX 재파싱 실패 - {}", e);
@@ -574,9 +590,22 @@ pub(crate) fn export_hwpx(args: &[String]) -> i32 {
                     }
 
                     if verify_options.verify {
-                        let diff = rhwp::serializer::hwpx::roundtrip::diff_documents(
-                            doc.document(),
-                            reloaded.document(),
+                        // [#8306] 저장기의 의도된 정규화(#6869 쪽 번호 위치 접기, 합성 줄
+                        // 생략)를 같은 규칙으로 양쪽에 적용해 비교한다. 합성 줄은 파일에
+                        // 저장된 값이 아니라 rhwp 가 불러올 때 만드는 값이라 재파싱 쪽에도
+                        // 다시 생긴다.
+                        let expected =
+                            rhwp::serializer::hwpx::roundtrip::hwpx_export_expected_document(
+                                &doc.hwpx_export_expected_document(),
+                            );
+                        let reloaded_comparable =
+                            rhwp::serializer::hwpx::roundtrip::hwpx_export_expected_document(
+                                reloaded.document(),
+                            );
+                        // 저장 정규화와 저장 줄 캐시 계약을 모두 적용한다 (#8306, #8310).
+                        let diff = rhwp::serializer::hwpx::roundtrip::diff_exported_hwpx_documents(
+                            &expected,
+                            &reloaded_comparable,
                         );
                         // HWP 계열은 HWPX와 표현 자리가 다른 필드 메타데이터가 있고,
                         // HWP3에는 하이퍼텍스트·빈 그림 imgRect의 추가 정규화가 있다.
@@ -587,8 +616,8 @@ pub(crate) fn export_hwpx(args: &[String]) -> i32 {
                             }
                             rhwp::parser::FileFormat::Hwp3 => {
                                 rhwp::serializer::hwpx::roundtrip::strip_hwp3_to_hwpx_noise(
-                                    doc.document(),
-                                    reloaded.document(),
+                                    &expected,
+                                    &reloaded_comparable,
                                     diff,
                                 )
                             }
@@ -613,7 +642,7 @@ pub(crate) fn export_hwpx(args: &[String]) -> i32 {
                     }
                 }
                 if json_mode {
-                    emit_envelope(bytes.len(), verify_report, verify_pages_report);
+                    emit_envelope(persisted_bytes_len, verify_report, verify_pages_report);
                 }
                 if exit_code != EXIT_OK {
                     process::exit(exit_code);

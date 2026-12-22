@@ -29,16 +29,19 @@
 //!
 //! ## 다이제스트 규약
 //!
-//! serde 직렬화(JSON 인코딩)를 blake3 로 해시한다 — `Debug`/`DefaultHasher`/
-//! 재귀 `Clone` 스냅샷에 의존하지 않는다. serde_json 은 구조체 필드를 선언
-//! 순서로, 숫자·float 를 결정적 표기(ryu/itoa)로 방출하므로 같은 프로세스에서
-//! 항상 같은 바이트를 낸다. DocInfo 트리에는 순회 순서가 비결정적인 맵 타입이
+//! serde 직렬화를 이진 인코딩([`digest_encoding`])으로 blake3 에 넘긴다 —
+//! `Debug`/`DefaultHasher`/재귀 `Clone` 스냅샷에 의존하지 않는다. 인코딩은 구조체
+//! 필드를 선언 순서로, 숫자·float 를 고정 바이트로 방출하므로 같은 프로세스에서
+//! 항상 같은 바이트를 낸다. 다이제스트는 같은 프로세스의 같은 타입 값끼리만
+//! 비교하며 저장하지 않는다. DocInfo 트리에는 순회 순서가 비결정적인 맵 타입이
 //! 없다(생기면 이 모듈에서 정렬 직렬화로 감싸야 한다). 봉인 대상 필드는
 //! [`doc_info_model_digest`] 가 **전수 구조분해**로 나열한다 — 필드 추가 시
 //! 컴파일 오류로 목록 갱신을 강제한다.
 //!
 //! Section(`raw_stream`)·본문 컨트롤 raw 레코드의 같은 계약은 #4488·#4495 가
 //! 별도로 다룬다 — 스트림·소유자가 다르다.
+
+mod digest_encoding;
 
 use serde::Serialize;
 
@@ -76,16 +79,23 @@ pub fn bytes_digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
+/// 모델 값의 다이제스트 — serde 직렬화를 [`digest_encoding`] 의 이진 인코딩으로 해시한다.
+pub(crate) fn value_digest<T: Serialize + ?Sized>(value: &T, context: &str) -> [u8; 32] {
+    let mut writer = digest_encoding::DigestWriter::new();
+    value.serialize(&mut writer).expect(context);
+    writer.finish()
+}
+
 /// 레코드(직렬화 가능한 모델 값) 하나의 다이제스트.
 ///
 /// 레코드의 `raw_data` 필드도 다이제스트에 포함된다 — 모델 필드가 변하지 않는 한
 /// `raw_data` 는 파싱 시점 그대로이므로 판정에 영향이 없고, `raw_data` 만 바꿔치기
 /// 하는 변경도 불일치로 떨어져 승인되지 않는다.
 pub fn record_digest<T: Serialize>(record: &T) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    serde_json::to_writer(&mut hasher, record)
-        .expect("레코드 다이제스트 직렬화는 실패할 수 없다 (순수 인메모리 인코딩)");
-    *hasher.finalize().as_bytes()
+    value_digest(
+        record,
+        "레코드 다이제스트 직렬화는 실패할 수 없다 (순수 인메모리 인코딩)",
+    )
 }
 
 /// 봉인 컨테이너에서 `idx` 레코드의 raw 재사용 허용 여부.
@@ -181,10 +191,10 @@ pub fn doc_info_model_digest(doc_info: &DocInfo, doc_props: &DocProperties) -> [
         props: doc_props,
     };
 
-    let mut hasher = blake3::Hasher::new();
-    serde_json::to_writer(&mut hasher, &fp)
-        .expect("모델 다이제스트 직렬화는 실패할 수 없다 (순수 인메모리 인코딩)");
-    *hasher.finalize().as_bytes()
+    value_digest(
+        &fp,
+        "모델 다이제스트 직렬화는 실패할 수 없다 (순수 인메모리 인코딩)",
+    )
 }
 
 /// 레코드 봉인 묶음 계산 — 봉인 시점의 목록 순서 그대로.
@@ -248,6 +258,10 @@ pub struct SectionSeal {
     pub model_digest: [u8; 32],
     /// 봉인 시점 `raw_stream` 바이트의 다이제스트.
     pub raw_digest: [u8; 32],
+    /// 비배포 HWP에서 읽은 ViewText 본문인지 표시한다.
+    pub from_viewtext: bool,
+    /// Source-owned cell metrics survive a rewrite of the section's wire records.
+    pub preserves_source_line_cache: bool,
 }
 
 /// Section 모델 상태의 다이제스트 — raw 캐시 필드는 전수 구조분해로 뺀다.
@@ -255,6 +269,7 @@ pub fn section_model_digest(section: &crate::model::document::Section) -> [u8; 3
     let crate::model::document::Section {
         section_def,
         paragraphs,
+        trailing_lists,
         raw_stream: _,
         raw_provenance: _,
     } = section;
@@ -263,26 +278,35 @@ pub fn section_model_digest(section: &crate::model::document::Section) -> [u8; 3
     struct Fingerprint<'a> {
         section_def: &'a crate::model::document::SectionDef,
         paragraphs: &'a [crate::model::paragraph::Paragraph],
+        trailing_lists: &'a Option<crate::model::section_tail::SectionTail>,
     }
 
-    let mut hasher = blake3::Hasher::new();
-    serde_json::to_writer(
-        &mut hasher,
+    value_digest(
         &Fingerprint {
             section_def,
             paragraphs,
+            trailing_lists,
         },
+        "모델 다이제스트 직렬화는 실패할 수 없다 (순수 인메모리 인코딩)",
     )
-    .expect("모델 다이제스트 직렬화는 실패할 수 없다 (순수 인메모리 인코딩)");
-    *hasher.finalize().as_bytes()
 }
 
 impl crate::model::document::Section {
     /// 파싱(+로드 픽스업) 완료 시점에 호출 — raw 캐시가 있으면 봉인한다.
     pub fn seal_raw_provenance(&mut self) {
+        let from_viewtext = self
+            .raw_provenance
+            .as_ref()
+            .is_some_and(|seal| seal.from_viewtext);
+        let preserves_source_line_cache = self
+            .raw_provenance
+            .as_ref()
+            .is_some_and(|seal| seal.preserves_source_line_cache);
         self.raw_provenance = self.raw_stream.as_ref().map(|raw| SectionSeal {
             model_digest: section_model_digest(self),
             raw_digest: bytes_digest(raw),
+            from_viewtext,
+            preserves_source_line_cache,
         });
     }
 
@@ -306,7 +330,17 @@ impl crate::model::document::Section {
 /// `serialize_ole_data` 의 모델 경로가 소비하는 필드가 판정 범위다 — 그 밖의
 /// 필드 변경은 이 레코드의 바이트에 영향을 주지 않으므로 raw 를 유지한다.
 pub fn ole_payload_digest(ole: &crate::model::shape::OleShape) -> [u8; 32] {
-    record_digest(&(ole.extent_x, ole.extent_y, ole.bin_data_id))
+    // [#9893] 26바이트 레코드의 테두리 색·두께·속성도 payload 필드다. 빠지면 테두리만
+    // 바꾼 편집에서 봉인이 맞아 옛 레코드가 그대로 쓰였다.
+    let border = &ole.drawing.border_line;
+    record_digest(&(
+        ole.extent_x,
+        ole.extent_y,
+        ole.bin_data_id,
+        border.color,
+        border.width,
+        border.attr,
+    ))
 }
 
 /// [#4495] 하위 raw 레코드를 가진 컨트롤 전부를 깊이 우선으로 봉인한다.
@@ -392,6 +426,9 @@ fn seal_raw_bearing_controls(paragraphs: &mut [crate::model::paragraph::Paragrap
                     }
                 }
                 Control::Equation(eq) => {
+                    if let Some(caption) = &mut eq.caption {
+                        walk_caption(caption);
+                    }
                     if !eq.raw_ctrl_data.is_empty() {
                         eq.raw_ctrl_seal = Some(record_digest(&eq.common));
                     }
@@ -431,7 +468,64 @@ impl crate::model::document::Document {
             for master_page in &mut section.section_def.master_pages {
                 seal_raw_bearing_controls(&mut master_page.paragraphs);
             }
+        }
+        self.seal_section_tail_provenance();
+        self.seal_loaded_memo_tails();
+        let source_line_caches: Vec<_> = self
+            .sections
+            .iter()
+            .map(|section| {
+                section.raw_stream.as_deref().is_some_and(|body| {
+                    self.provenance.format == crate::model::provenance::SourceFormat::Hwp5
+                        && !crate::model::line_seg_tags::owns_managed_cache(self, body)
+                })
+            })
+            .collect();
+        for (section, preserves_source_line_cache) in
+            self.sections.iter_mut().zip(source_line_caches)
+        {
             section.seal_raw_provenance();
+            if let Some(seal) = &mut section.raw_provenance {
+                seal.preserves_source_line_cache = preserves_source_line_cache;
+            }
+        }
+    }
+
+    /// Direct HWP parsing also owns a stable section-tail projection before
+    /// returning editable IR. This leaves its existing raw-cache policy intact.
+    pub(crate) fn seal_section_tail_provenance(&mut self) {
+        let tail_digest = self
+            .sections
+            .iter()
+            .any(|s| s.trailing_lists.is_some())
+            .then(|| crate::model::section_tail::projection_digest(self));
+        for section in &mut self.sections {
+            if let Some(tail) = &mut section.trailing_lists {
+                tail.projection_seal = tail_digest;
+            }
+        }
+    }
+
+    /// 원본 문서의 로드·정규화 시점에만 메모 본문과 원본 레코드를 연결한다.
+    /// 이후 바탕쪽 또는 스타일 참조를 다시 봉인해도 미저장 메모 편집을 승인하지 않는다.
+    pub(crate) fn seal_loaded_memo_tails(&mut self) {
+        let mut digest = None;
+        for i in 0..self.sections.len() {
+            let has_memo = self.sections[i]
+                .trailing_lists
+                .as_ref()
+                .is_some_and(|tail| tail.record_groups().any(|(memo, _)| memo));
+            if has_memo {
+                let seal = *digest.get_or_insert_with(|| {
+                    let lists = crate::model::section_tail::collect(
+                        &self.sections,
+                        &crate::storage::Unbounded,
+                    )
+                    .unwrap();
+                    crate::model::section_tail::memo_digest(&lists)
+                });
+                self.sections[i].trailing_lists.as_mut().unwrap().memo_seal = Some(seal);
+            }
         }
     }
 }
