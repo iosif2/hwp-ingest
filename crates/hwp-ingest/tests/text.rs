@@ -205,7 +205,7 @@ fn provenance_names_the_engine_and_the_vendored_rhwp() {
 
     assert_eq!(result.provenance.extraction_version, 1);
     assert_eq!(result.provenance.engine_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(result.provenance.rhwp_version, "0.8.7");
+    assert_eq!(result.provenance.rhwp_version, "0.9.3");
 }
 
 #[test]
