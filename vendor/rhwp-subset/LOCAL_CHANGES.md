@@ -2,6 +2,27 @@
 
 This file records hwp-ingest-local changes applied after the recorded upstream import because vendor/rhwp-subset is a surgical source subset and does not carry upstream git history. Keep one reverse-chronological entry per hwp-ingest commit that changes upstream-derived source files.
 
+## 2026-12-22 — v0.9.3 resync: vendored manifest adaptation
+
+Status: hwp-ingest-local build adaptation of the unmodified v0.9.3 import (`d29161a12171a8dab4982089752b25414fd2bd4f`); no parser/layout/render source is changed. Supersedes the v0.8.7 manifest adaptation below.
+
+Scope: `vendor/rhwp-subset/Cargo.toml` and five upstream asset files under `assets/`. Upstream `src/` and `crates/rhwp-*` are untouched.
+
+Problem: The upstream v0.9.3 manifest declares its own `[workspace]`, four `[[bin]]` targets (`rhwp`, `rhwp-q`, `rhwp-agent`, `font-metric-gen`), 48 `[[test]]` and 18 `[[example]]` targets pointing at files outside this subset, and `[profile.*]` tables. New in v0.9.x, it also takes five dependencies by `path` from upstream's own `vendor/` directory, which this subset does not import (`rhwp-codec-resource`, `rhwp-zune-jpeg`, `rhwp-jpeg-encoder`, `rhwp-svg2pdf`, and the optional `rhwp-pdf-import-backend`), and the library now `include_bytes!`/`include_str!`s three files under upstream `assets/`. `wasm_api` moved behind a new `wasm-api` cargo feature.
+
+Behavior:
+
+- Removed the nested `[workspace]`, every `[[bin]]`/`[[test]]`/`[[example]]` target, and `[profile.*]`. Upstream no longer has a `[patch.crates-io]` table. The library target, features, and lints are unchanged; `autobins = false` is now upstream's own setting.
+- Dropped only the `path = "vendor/..."` key from the five upstream-vendor dependencies, so they resolve from crates.io at the exact versions upstream pins (`=0.1.1`, `=0.5.15-rhwp.1`, `=0.7.1-rhwp.1`, `=0.13.0-rhwp.1`, `=0.3.78-rhwp.2`). Upstream publishes these forks itself, so the code is the same as its `vendor/` copies and no third-party fork source is added to this tree.
+- Added the upstream assets the library embeds, byte-identical to v0.9.3: `assets/font-rules/font_rule_registry_v2.json`, `assets/fonts/enclosed-pua-metrics.json`, `assets/fonts/LatinModernMath-VariableOutline-subset.otf`. The last one is a derived Latin Modern Math subset under the GUST Font License, so its `assets/fonts/MANIFEST-RHWP-LMM-VariableOutline.txt` and `assets/fonts/LatinModernMath-GUST-FONT-LICENSE.txt` are imported with it.
+- Outside the vendored tree, the root workspace dependency enables `features = ["wasm-api"]` (still `default-features = false`), because the adapter uses `rhwp::wasm_api::HwpDocument`. `pdf-import` and `native-webfont-download` stay off, so no PDF import backend is built and the library opens no network connection.
+
+Verification: `cargo check -p rhwp --lib` passes against the unmodified v0.9.3 library source.
+
+Files: `Cargo.toml`, `LOCAL_CHANGES.md`, `assets/` (five files), and root `Cargo.toml`/`Cargo.lock`.
+
+Upstream sync: Re-apply the same removals on every resync. Check that the crates.io versions of the upstream-vendor forks still match the pins, and re-list the `include_bytes!`/`include_str!` paths outside `src/` that are not behind `cfg(test)`, a disabled feature, or `src/bin`.
+
 ## 2026-10-30 — page text extraction with transient render options
 
 Status: hwp-ingest-local wrapper; removable if upstream exposes an equivalent transient option for text extraction.
