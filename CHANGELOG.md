@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- Resynced the vendored `rhwp` subset to v0.9.3. SVG/PDF output can differ slightly from 0.2.0 in layout details, and `rhwp_version` in text extraction provenance is now `0.9.3`.
+
+### Fixed
+
+- Concurrent PDF conversions in one process no longer collide on the temporary `rsvg-convert` workspace, which could fail a conversion with "File exists" or "Invalid argument".
+
 ## 0.2.0
 
 ### Added
