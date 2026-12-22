@@ -114,8 +114,11 @@ impl BlockCutQuery<'_> {
 
         if source_complete_rowspan_block {
             let remaining_band = budget;
-            let source_content_height =
-                layout_engine.row_block_content_height(table, b_start, b_end, &[], &[], styles);
+            // 아래 행 칸은 그 행 위치부터 쌓이므로 묶음 안 위치를 더한 바닥으로 잰다.
+            // 칸별 내용 최댓값만 보면 잘릴 마지막 행의 줄까지 "띠 안에서 완결"로
+            // 오판해 그 줄을 줄인 띠 밖 본문 아래에 그린다(1191000 122쪽, #10349).
+            let source_content_height = layout_engine
+                .row_block_offset_content_bottom(table, b_start, b_end, cut_row_h, cs, styles);
             let before_last_row = (b_start..b_end.saturating_sub(1))
                 .map(|row| cut_row_h[row])
                 .sum::<f64>()
@@ -142,22 +145,11 @@ impl BlockCutQuery<'_> {
         } = *self;
         let rowbreak_rowspan_block = block.rowbreak_rowspan_block;
         if rowbreak_rowspan_block {
-            // 원본 여러 셀의 첫 프레임이 완결되면 한 줄 높이여도 물리 경계다.
-            // 일반 고아 방지 최소 높이 때문에 유효한 저장 컷을 다음 쪽으로 보내지 않는다.
-            let complete_source_frame = res.consumed_height > 0.0
-                && self
-                    .rows
-                    .layout_engine
-                    .row_block_cut_ends_at_saved_first_line_restart(
-                        self.rows.table,
-                        (block.b_start, block.b_end),
-                        self.blk_start_cut,
-                        &res.end_cut,
-                        self.rows.styles,
-                    );
-            r == cursor_row
-                || (res.hit_hard_break
-                    && (res.consumed_height >= MIN_TOP_KEEP_PX || complete_source_frame))
+            // 컷이 셀 저장 사다리의 쪽 되감김(hard break)에서 끝나면 한/글이 기록한
+            // 쪽 경계다. 그 조각이 한 줄 높이여도 물리 경계이므로, 재조판 컷용 고아
+            // 방지 최소 높이로 유효한 저장 컷을 다음 쪽으로 보내지 않는다(#8532).
+            // 모든 줄이 0인 겹친 사다리는 되감김으로 판정되지 않으므로 여기 오지 않는다.
+            r == cursor_row || (res.hit_hard_break && res.consumed_height > 0.0)
         } else {
             r == cursor_row || (genuinely_page_larger && res.consumed_height >= MIN_TOP_KEEP_PX)
         }
@@ -180,8 +172,12 @@ impl BlockCutQuery<'_> {
         } = *self;
         let mt = rows.mt;
         let rowbreak_use_row_offsets = block.rowbreak_use_row_offsets;
-        let painted_cut_exceeds_budget = !res.hit_hard_break
-            && rows.fragment_height(block, block.b_end, blk_start_cut, &res.end_cut) > budget + 0.5;
+        // 저장 되감김(hard break)에서 끝난 컷도 그린 조각이 예산을 넘으면 행 오프셋 컷을 다시
+        // 시도한다. 일반 컷 워크는 칸마다 블록 위에서부터 예산을 세므로, 되감김이 한 칸에만 있으면
+        // 같은 행의 다른 칸은 행 시작 y 만큼 더 실린다(민원처리기준표 2020 Print 8쪽 행 14–16:
+        // 예산 520.4px, 행 16 시작 247.3px — 되감김 없는 「변경」 칸이 20줄을 받아 199.6px 넘침).
+        let painted_cut_exceeds_budget =
+            rows.fragment_height(block, block.b_end, blk_start_cut, &res.end_cut) > budget + 0.5;
         (res.fully_consumed || !allow_block_split || painted_cut_exceeds_budget)
             && mt.allows_row_break_split()
             && can_intra_split

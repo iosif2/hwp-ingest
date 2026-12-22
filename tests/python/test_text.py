@@ -115,7 +115,7 @@ def test_source_identity_and_provenance() -> None:
     assert result.source_size_bytes == len(data)
     assert result.pages[0].artifact_key == f"{FOOTNOTE_HWP_SHA256}:p0:v1"
     assert result.extraction_version == 1
-    assert result.rhwp_version == "0.8.7"
+    assert result.rhwp_version == "0.9.3"
     assert result.engine_version == importlib.metadata.version("hwp-ingest")
 
 

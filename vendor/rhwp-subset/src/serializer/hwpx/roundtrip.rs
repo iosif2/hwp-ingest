@@ -51,6 +51,11 @@ use crate::parser::hwpx::parse_hwpx;
 use crate::serializer::hwpx::serialize_hwpx;
 use crate::serializer::SerializeError;
 
+mod export_cache;
+pub(crate) use export_cache::project_body_paragraphs as project_exported_body_line_caches;
+pub(crate) use export_cache::project_paragraphs as project_exported_line_caches;
+pub use export_cache::{diff_exported_hwp_documents, diff_exported_hwpx_documents};
+
 /// IR diff 결과 — 발견된 차이 목록을 보관.
 #[derive(Debug, Default)]
 pub struct IrDiff {
@@ -752,6 +757,187 @@ fn is_hwpx_to_hwp_incomparable(d: &IrDifference) -> bool {
         _ => false,
     }
 }
+/// [#8306] `export-hwpx --verify` 의 기대 IR — 원본 IR 에 HWPX 저장의 **의도된 정규화**를
+/// 저장기와 같은 규칙으로 먼저 적용한다.
+///
+/// - 같은 문단의 두 번째 이후 쪽 번호 위치(#6869): 저장기는 내지 않고 그 자리만큼 뒤
+///   위치를 당긴다. 같은 판정([`super::section::hwpx_collapsed_page_number_pos_indices`])으로
+///   컨트롤과 그 8유닛 자리를 걷어낸다([`Paragraph::remove_control_slot_like_hwpx_export`]).
+/// - 줄이 모두 reflow 합성(bit 31)인 문단(#5847): 저장기는 `linesegarray` 를 내지 않는다
+///   ([`super::section::line_segs_are_all_synthetic`]).
+///
+/// 재파싱 IR 에도 같은 함수를 적용한다 — 합성 줄은 rhwp 가 불러올 때 다시 만들고, 접기는
+/// 이미 접힌 문단에서 아무것도 바꾸지 않는다. 비교 자체(`diff_documents`)는 바꾸지 않는다
+/// (범용 `ir-diff` 도 그 함수를 쓴다). 이 정규화로 설명되지 않는 차이는 그대로 손실로
+/// 보고된다.
+///
+/// [`Paragraph::remove_control_slot_like_hwpx_export`]: crate::model::paragraph::Paragraph::remove_control_slot_like_hwpx_export
+pub fn hwpx_export_expected_document(doc: &Document) -> Document {
+    let policy = HwpxExportNormalization {
+        legacy_symbols: doc.uses_legacy_body_symbols(),
+        native_hwpx_source: super::context::is_native_hwpx_source(doc),
+    };
+    let mut expected = doc.clone();
+    for section in &mut expected.sections {
+        for para in &mut section.paragraphs {
+            normalize_paragraph_like_hwpx_export(para, policy);
+        }
+    }
+    expected
+}
+
+#[derive(Clone, Copy)]
+struct HwpxExportNormalization {
+    legacy_symbols: bool,
+    native_hwpx_source: bool,
+}
+
+fn normalize_paragraph_like_hwpx_export(
+    para: &mut crate::model::paragraph::Paragraph,
+    policy: HwpxExportNormalization,
+) {
+    use crate::model::control::Control;
+
+    for control in &mut para.controls {
+        match control {
+            Control::Table(table) => {
+                for cell in &mut table.cells {
+                    cell.paragraphs
+                        .iter_mut()
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
+                }
+                if let Some(caption) = &mut table.caption {
+                    caption
+                        .paragraphs
+                        .iter_mut()
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
+                }
+            }
+            Control::Picture(picture) => {
+                if let Some(caption) = &mut picture.caption {
+                    caption
+                        .paragraphs
+                        .iter_mut()
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
+                }
+            }
+            Control::Equation(eq) => {
+                if let Some(caption) = &mut eq.caption {
+                    caption
+                        .paragraphs
+                        .iter_mut()
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
+                }
+            }
+            Control::Shape(shape) => normalize_shape_like_hwpx_export(shape, policy),
+            Control::Field(field) => field
+                .memo_paragraphs
+                .iter_mut()
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
+            Control::Footnote(note) => note
+                .paragraphs
+                .iter_mut()
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
+            Control::Endnote(note) => note
+                .paragraphs
+                .iter_mut()
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
+            Control::Header(header) => header
+                .paragraphs
+                .iter_mut()
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
+            Control::Footer(footer) => footer
+                .paragraphs
+                .iter_mut()
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
+            _ => {}
+        }
+    }
+
+    let collapsed =
+        super::section::hwpx_collapsed_page_number_pos_indices(para, policy.native_hwpx_source);
+    let symbols = super::body_symbols::BodySymbolExpansion::for_paragraph(
+        para,
+        policy.legacy_symbols,
+        &crate::storage::Unbounded,
+    )
+    .expect("unbounded symbol projection");
+    symbols.apply_to_expected(para);
+
+    // 뒤에서부터 걷어내야 앞 컨트롤의 자리 좌표가 유지된다.
+    for index in collapsed.into_iter().rev() {
+        para.remove_control_slot_like_hwpx_export(index);
+    }
+    normalize_cell_line_tags(para);
+    if super::section::line_segs_are_all_synthetic(&para.line_segs) {
+        para.line_segs.clear();
+    }
+}
+
+fn normalize_cell_line_tags(para: &mut crate::model::paragraph::Paragraph) {
+    if super::section::publish_edited_cell_lines(para) {
+        for line in &mut para.line_segs {
+            line.tag &= !crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+        }
+    }
+}
+
+fn normalize_shape_like_hwpx_export(
+    shape: &mut crate::model::shape::ShapeObject,
+    policy: HwpxExportNormalization,
+) {
+    if let Some(text_box) = shape_text_box_mut(shape) {
+        for para in &mut text_box.paragraphs {
+            normalize_paragraph_like_hwpx_export(para, policy);
+        }
+    }
+    if let Some(caption) = shape_caption_mut(shape) {
+        for para in &mut caption.paragraphs {
+            normalize_paragraph_like_hwpx_export(para, policy);
+        }
+    }
+    if let crate::model::shape::ShapeObject::Group(group) = shape {
+        for child in &mut group.children {
+            normalize_shape_like_hwpx_export(child, policy);
+        }
+    }
+}
+
+fn shape_text_box_mut(
+    s: &mut crate::model::shape::ShapeObject,
+) -> Option<&mut crate::model::shape::TextBox> {
+    use crate::model::shape::ShapeObject::*;
+    match s {
+        Line(x) => x.drawing.text_box.as_mut(),
+        Rectangle(x) => x.drawing.text_box.as_mut(),
+        Ellipse(x) => x.drawing.text_box.as_mut(),
+        Arc(x) => x.drawing.text_box.as_mut(),
+        Polygon(x) => x.drawing.text_box.as_mut(),
+        Curve(x) => x.drawing.text_box.as_mut(),
+        Chart(x) => x.drawing.text_box.as_mut(),
+        Ole(x) => x.drawing.text_box.as_mut(),
+        Group(_) | Picture(_) => None,
+    }
+}
+
+fn shape_caption_mut(
+    s: &mut crate::model::shape::ShapeObject,
+) -> Option<&mut crate::model::shape::Caption> {
+    use crate::model::shape::ShapeObject::*;
+    match s {
+        Line(x) => x.drawing.caption.as_mut(),
+        Rectangle(x) => x.drawing.caption.as_mut(),
+        Ellipse(x) => x.drawing.caption.as_mut(),
+        Arc(x) => x.drawing.caption.as_mut(),
+        Polygon(x) => x.drawing.caption.as_mut(),
+        Curve(x) => x.drawing.caption.as_mut(),
+        Chart(x) => x.caption.as_mut(),
+        Ole(x) => x.caption.as_mut(),
+        Group(x) => x.caption.as_mut(),
+        Picture(x) => x.caption.as_mut(),
+    }
+}
+
 pub fn diff_documents(a: &Document, b: &Document) -> IrDiff {
     let mut diff = IrDiff::default();
 
@@ -1270,6 +1456,15 @@ fn diff_paragraph_linesegs_with_axis(
                     }
                 }
             }
+            (Control::Equation(ea), Control::Equation(eb)) => {
+                if let (Some(ca), Some(cb)) = (&ea.caption, &eb.caption) {
+                    for (k, (qa, qb)) in ca.paragraphs.iter().zip(cb.paragraphs.iter()).enumerate()
+                    {
+                        let p = format!("{path}/ctrl[{ci}]eq.caption.p[{k}]");
+                        diff_paragraph_linesegs(out, section, paragraph, &p, qa, qb);
+                    }
+                }
+            }
             (Control::Shape(sa), Control::Shape(sb)) => {
                 let p = format!("{path}/ctrl[{ci}]shape");
                 diff_shape_linesegs(out, section, paragraph, &p, sa, sb);
@@ -1498,6 +1693,21 @@ fn diff_paragraph_char_shapes(
             // 수식 설명 비교 (#1392) — equation 은 본문 텍스트 비교 대상이 아니므로
             // description 만 동승.
             (Control::Equation(ea), Control::Equation(eb)) => {
+                if let Some(detail) = diff_table_caption(&ea.caption, &eb.caption) {
+                    diff.push(IrDifference::ObjectCaption {
+                        section,
+                        paragraph,
+                        path: format!("{path}/ctrl[{ci}]eq.caption"),
+                        detail,
+                    });
+                }
+                if let (Some(ca), Some(cb)) = (&ea.caption, &eb.caption) {
+                    for (k, (qa, qb)) in ca.paragraphs.iter().zip(cb.paragraphs.iter()).enumerate()
+                    {
+                        let p = format!("{path}/ctrl[{ci}]eq.caption.p[{k}]");
+                        diff_paragraph_char_shapes(diff, section, paragraph, &p, qa, qb);
+                    }
+                }
                 if let Some(detail) =
                     diff_object_comment(&ea.common.description, &eb.common.description)
                 {
@@ -2148,6 +2358,7 @@ mod tests {
 
         let mut a = doc_with_control(Control::Unknown(UnknownControl {
             ctrl_id: 0x1234_5678,
+            ..Default::default()
         }));
         a.sections[0].paragraphs[0].controls.push(picture_control());
         let b = doc_with_control(picture_control());

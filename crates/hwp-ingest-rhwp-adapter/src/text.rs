@@ -19,7 +19,7 @@ use rhwp::renderer::compat::RenderCompatibilityOptions;
 use rhwp::service::{DocumentService, OpenOptions, ServiceError};
 
 /// Version of the vendored `rhwp` crate. Kept equal to `vendor/rhwp-subset/Cargo.toml` by a test.
-pub const RHWP_VERSION: &str = "0.8.7";
+pub const RHWP_VERSION: &str = "0.9.3";
 
 /// Largest page range a single request may cover.
 ///
@@ -248,7 +248,11 @@ fn source_format(format: FileFormat) -> Option<SourceFormat> {
         FileFormat::Hwpx => Some(SourceFormat::Hwpx),
         FileFormat::Hwp3 => Some(SourceFormat::Hwp3),
         FileFormat::Hml => Some(SourceFormat::Hml),
-        FileFormat::DrmProtected | FileFormat::Empty | FileFormat::Unknown => None,
+        // rhwp can detect PDF, but hwp-ingest builds it without `pdf-import` and treats PDF as an
+        // unsupported input.
+        FileFormat::Pdf | FileFormat::DrmProtected | FileFormat::Empty | FileFormat::Unknown => {
+            None
+        }
     }
 }
 

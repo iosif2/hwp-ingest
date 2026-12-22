@@ -112,6 +112,9 @@ impl crate::document_core::DocumentCore {
         for para in &mut foreign_paras {
             strip_section_scoped_controls(para);
         }
+        // 외부/HTML 붙여넣기는 메모 본문을 싣지 않는다. 앵커만 남기면 본문 없는
+        // 메모 필드가 되므로 필드를 떼고 글자만 남긴다.
+        crate::document_core::queries::memo_query::drop_memo_fields(&mut foreign_paras);
 
         let imported_bin = pool.imported();
         pool.restore(&mut self.document);
@@ -167,12 +170,13 @@ impl crate::document_core::DocumentCore {
             let char_offsets = foreign_paras[0].char_offsets.clone();
             let new_chars = text.chars().count();
 
-            self.document.sections[section_idx].paragraphs[para_idx]
-                .insert_text_at(char_offset, &text);
+            let target = &mut self.document.sections[section_idx].paragraphs[para_idx];
+            let caret_base = super::text_editing::insertion_caret_base(target, char_offset);
+            let inserted_at = target.insert_text_from_paragraph(char_offset, &foreign_paras[0]);
             self.apply_clipboard_char_shapes(
                 section_idx,
                 para_idx,
-                char_offset,
+                inserted_at,
                 &char_shapes,
                 &char_offsets,
                 new_chars,
@@ -196,7 +200,7 @@ impl crate::document_core::DocumentCore {
             self.recompose_paragraph(section_idx, para_idx);
             self.paginate_if_needed();
 
-            let new_offset = char_offset + new_chars;
+            let new_offset = caret_base + new_chars;
             self.event_log.push(DocumentEvent::ContentPasted {
                 section: section_idx,
                 para: para_idx,
@@ -702,6 +706,11 @@ impl RemapCtx<'_> {
                 }
             }
             Control::Picture(picture) => self.picture(picture),
+            Control::Equation(eq) => {
+                if let Some(caption) = &mut eq.caption {
+                    self.paragraphs(&mut caption.paragraphs);
+                }
+            }
             Control::Shape(shape) => self.shape(shape),
             Control::Header(header) => self.paragraphs(&mut header.paragraphs),
             Control::Footer(footer) => self.paragraphs(&mut footer.paragraphs),
@@ -822,6 +831,11 @@ fn collect_max_field_id_from_control(ctrl: &Control, max_id: &mut u32) {
                 collect_max_field_id(&caption.paragraphs, max_id);
             }
         }
+        Control::Equation(eq) => {
+            if let Some(caption) = &eq.caption {
+                collect_max_field_id(&caption.paragraphs, max_id);
+            }
+        }
         Control::Shape(shape) => collect_max_field_id_from_shape(shape, max_id),
         Control::Header(header) => collect_max_field_id(&header.paragraphs, max_id),
         Control::Footer(footer) => collect_max_field_id(&footer.paragraphs, max_id),
@@ -918,6 +932,7 @@ fn drop_leading_control_slots(para: &mut Paragraph, max_slots: usize) {
     }
 
     let shift = (slots as u32) * 8;
+    para.delete_nb_space_origin_range(0, slots);
     para.text = chars[slots..].iter().collect();
     para.char_offsets = para.char_offsets[slots..]
         .iter()

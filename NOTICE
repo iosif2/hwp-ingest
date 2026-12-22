@@ -2,8 +2,8 @@ hwp-ingest includes a vendored subset of rhwp.
 
 rhwp
 Origin: https://github.com/edwardkim/rhwp
-Imported commit: 1a76570e833917d15817415a53c09ad61ab3203f
-Imported tag: v0.8.7
+Imported commit: d29161a12171a8dab4982089752b25414fd2bd4f
+Imported tag: v0.9.3
 License: MIT
 Copyright: Copyright (c) 2025-2026 Edward Kim
 
@@ -17,6 +17,14 @@ sponsored by, or endorsed by Hancom Inc.
 
 The upstream-derived code is stored under vendor/rhwp-subset. hwp-ingest adapter
 and binding code remains outside that tree.
+
+rhwp embeds a derived subset of Latin Modern Math 1.959 for equation outlines,
+copyright 2012-2014 B. Jackowski, P. Strzelczyk, P. Pianowski, under the GUST
+Font License. The license text is in
+licenses/LatinModernMath-GUST-FONT-LICENSE.txt and the derivation manifest is in
+vendor/rhwp-subset/assets/fonts.
+
+This software is based in part on the work of the Independent JPEG Group.
 
 Bundled font:
 hwp-ingest embeds one redistributable fallback font for PDF rendering on systems

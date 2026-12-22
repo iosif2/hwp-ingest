@@ -753,7 +753,10 @@ fn summarize_hwpx_xml(bytes: &[u8]) -> Result<HwpxXmlSummary, String> {
         let mut file = archive
             .by_index(index)
             .map_err(|error| format!("HWPX entry 열기 실패: {error}"))?;
-        let name = file.name().to_string();
+        let name = file
+            .name()
+            .map_err(|error| format!("HWPX entry 이름 읽기 실패: {error}"))?
+            .into_owned();
         if name.starts_with("BinData/") {
             summary.bindata_files += 1;
         }
@@ -854,6 +857,11 @@ fn summarize_control(control: &Control, summary: &mut IrSummary) {
         Control::Endnote(endnote) => summarize_paragraphs(&endnote.paragraphs, summary),
         Control::HiddenComment(comment) => summarize_paragraphs(&comment.paragraphs, summary),
         Control::Shape(shape) => summarize_shape(shape, summary),
+        Control::Equation(eq) => {
+            if let Some(caption) = &eq.caption {
+                summarize_paragraphs(&caption.paragraphs, summary);
+            }
+        }
         _ => {}
     }
 }
