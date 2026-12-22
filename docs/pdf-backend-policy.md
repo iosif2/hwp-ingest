@@ -126,12 +126,15 @@ PDF의 글자 모양은 `rsvg-convert`가 실행 환경의 fontconfig로 고른 
 - 호출자의 `FONTCONFIG_FILE`이 있으면 그 파일을 기반으로 삼고, 없으면 `/etc/fonts/fonts.conf` 등 알려진 시스템 위치를 쓴다. 기반 설정 파일을 찾지 못하면 시스템 폰트까지 잃을 수 있으므로 설정을 만들지 않고 기존 동작을 유지한다.
 - `<cachedir>`는 `<include>`보다 앞에 둔다. fontconfig는 새 캐시를 첫 번째 쓰기 가능한 캐시 폴더에 쓰는데, 대체 폰트 폴더의 경로가 변환마다 달라서 뒤에 두면 사용자의 `~/.cache/fontconfig`에 오래된 캐시 파일이 계속 쌓인다.
 - 설정을 만드는 데 실패하면 변환은 계속하고 대체 폰트만 빠진다.
+- macOS에서는 설정을 전달할 때 `PANGOCAIRO_BACKEND=fc`도 같은 프로세스에만 함께 전달한다. macOS의 Pango는 기본으로 CoreText로 폰트를 고르고 `FONTCONFIG_FILE`을 읽지 않아서, 이 값이 없으면 `font_dirs`와 내장 대체 폰트가 조용히 무시된다. 호출자가 `PANGOCAIRO_BACKEND`를 직접 지정했으면 그 값을 그대로 둔다.
 
 이 폰트가 해결하는 것은 한글뿐이다. 측정한 범위는 한글 음절 11,172자 100%, 라틴 100%이고, 한자(CJK Unified), 원문자(①), 전각 기호, 대부분의 화살표·수학 기호, 한컴 전용 PUA 기호는 0%에 가깝다. 이 글자들은 시스템 폰트(예: `fonts-noto-cjk`)나 `font_dirs`가 필요하다. 내장 폰트는 고딕 Regular 한 굵기라서 명조 문서도 이 고딕으로 그려지고 굵은 글씨는 굵기가 합성된다(PDF에 Bold 폰트가 따로 임베드되지 않는 것을 `pdffonts`로 확인했다).
 
 SVG 출력은 폰트를 담을 수 없으므로 이 정책의 대상이 아니다. SVG를 보는 쪽에 한글 폰트가 있어야 한다.
 
-macOS·Windows에서는 fontconfig 위치와 동작을 검증하지 않았다. 알려진 시스템 설정 파일이 없으면 대체 설정을 만들지 않으므로 기존 동작이 유지된다.
+macOS(Homebrew `librsvg`)에서는 fontconfig 백엔드로 바꾸면 폰트 매칭 주체가 CoreText에서 fontconfig로 바뀌므로, 같은 문서라도 PDF에 임베드되는 폰트가 달라질 수 있다. 저장소 fixture 7개로 비교했을 때 쪽 수는 모두 같았고, 4개는 임베드 폰트가 같았으며, `footnote-01`(HWP·HWPX)과 `tac-behindtext-table-flow`에서 굵은 글씨와 라틴·기호 일부의 폰트가 바뀌었다(예: `AppleSDGothicNeo-Bold` → `NanumGothicExtraBold`, `Helvetica`/`LucidaGrande` → `Verdana`/`Didot`). 이 비교는 나눔 폰트가 설치된 한 대의 macOS에서 한 것이다. 예전 동작이 필요하면 `PANGOCAIRO_BACKEND=coretext`를 지정한다. 이 경우 `font_dirs`와 내장 대체 폰트는 적용되지 않는다.
+
+Windows에서는 fontconfig 위치와 동작을 검증하지 않았고 `PANGOCAIRO_BACKEND`도 건드리지 않는다. 알려진 시스템 설정 파일이 없으면 대체 설정을 만들지 않으므로 기존 동작이 유지된다.
 
 ## Non-goals
 

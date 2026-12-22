@@ -95,6 +95,12 @@ sudo apt-get install fonts-noto-cjk
 SVG output cannot carry fonts, so whatever displays the SVG needs its own
 Korean font. The fallback only applies to PDF output.
 
+On macOS, `rsvg-convert` normally picks fonts through CoreText, which ignores
+`font_dirs` and the bundled font. PDF conversion therefore runs it with
+`PANGOCAIRO_BACKEND=fc` so fonts are picked through fontconfig, as on Linux.
+Set `PANGOCAIRO_BACKEND=coretext` yourself to keep CoreText font selection;
+`font_dirs` and the bundled font then have no effect.
+
 ## Font fallback and PUA glyphs
 
 `hwp-ingest` does not bundle Hancom or Microsoft fonts. PDF conversion asks

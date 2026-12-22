@@ -16,8 +16,18 @@ env:
 
 jobs:
   test:
-    name: Test / Ubuntu
-    runs-on: ubuntu-latest
+    name: Test / ${{ matrix.platform.name }}
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: Ubuntu
+            runner: ubuntu-latest
+          # macOS picks PDF fonts through a different Pango backend than Linux, so font handling
+          # that passes on Ubuntu can still be broken there.
+          - name: macOS
+            runner: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,13 +38,21 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install rsvg-convert
+      - name: Install rsvg-convert on Linux
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y librsvg2-bin
           rsvg-convert --version
 
+      - name: Install rsvg-convert on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install librsvg
+          rsvg-convert --version
+
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all --check
 
       - name: Run Rust conversion test
