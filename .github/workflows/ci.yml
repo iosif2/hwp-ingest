@@ -27,7 +27,7 @@ jobs:
           # macOS picks PDF fonts through a different Pango backend than Linux, so font handling
           # that passes on Ubuntu can still be broken there.
           - name: macOS
-            runner: macos-14
+            runner: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -90,7 +90,7 @@ jobs:
             target: x86_64-apple-darwin
             smoke: true
           - name: macos-aarch64
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
             smoke: true
           - name: windows-x86_64
