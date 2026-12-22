@@ -22,6 +22,7 @@ use crate::renderer::render_tree::BoundingBox;
 use crate::renderer::style_resolver::detect_lang_category;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
+use super::resources::ImageResourcePool;
 use super::{MAX_PORTABLE_FONT_BLOB_BYTES, MAX_PORTABLE_GLYPHS_PER_RUN};
 
 const MAX_STATIC_SVG_GLYPH_BYTES: usize = 1024 * 1024;
@@ -132,9 +133,21 @@ pub fn decode_font_bitmap_glyph_payload(
     }
     let face = ttf_parser::Face::parse(font_data, face_index)
         .map_err(|_| FontBitmapGlyphDecodeError::FaceParseFailed)?;
+    let glyph_id = ttf_parser::GlyphId(glyph_id as u16);
     let raster = face
-        .glyph_raster_image(ttf_parser::GlyphId(glyph_id as u16), options.pixels_per_em)
+        .glyph_raster_image(glyph_id, options.pixels_per_em)
         .ok_or(FontBitmapGlyphDecodeError::MissingRasterGlyph)?;
+    let mut payload = validate_bitmap_payload(&face, glyph_id, &raster, options)?;
+    payload.image_ref = resources.intern_image_bytes(raster.data);
+    Ok(payload)
+}
+
+fn validate_bitmap_payload(
+    face: &ttf_parser::Face<'_>,
+    glyph_id: ttf_parser::GlyphId,
+    raster: &ttf_parser::RasterGlyphImage<'_>,
+    options: &FontBitmapGlyphDecodeOptions,
+) -> Result<BitmapGlyphPayload, FontBitmapGlyphDecodeError> {
     if raster.format != ttf_parser::RasterImageFormat::PNG {
         return Err(FontBitmapGlyphDecodeError::UnsupportedRasterFormat);
     }
@@ -162,7 +175,6 @@ pub fn decode_font_bitmap_glyph_payload(
     }
 
     let scale = options.pixels_per_em as f64 / raster.pixels_per_em as f64;
-    let glyph_id = ttf_parser::GlyphId(glyph_id as u16);
     let uses_sbix_offsets = face
         .tables()
         .sbix
@@ -188,7 +200,7 @@ pub fn decode_font_bitmap_glyph_payload(
         f64::from(raster.width) * scale,
         f64::from(raster.height) * scale,
     );
-    let mut payload = BitmapGlyphPayload {
+    let payload = BitmapGlyphPayload {
         image_ref: ImageResourceId(usize::MAX),
         source_range_utf8: options.source_range_utf8,
         glyph_range: options.glyph_range,
@@ -201,7 +213,6 @@ pub fn decode_font_bitmap_glyph_payload(
     if !payload.has_strict_visual_contract() {
         return Err(FontBitmapGlyphDecodeError::InvalidPayloadContract);
     }
-    payload.image_ref = resources.intern_image_bytes(raster.data);
     Ok(payload)
 }
 
@@ -301,10 +312,22 @@ pub fn decode_font_svg_glyph_payload(
     let fragment = std::str::from_utf8(&svg_bytes)
         .map_err(|_| FontSvgGlyphDecodeError::InvalidUtf8)?
         .trim();
-    if !crate::renderer::static_svg::static_svg_fragment_has_path_layer(fragment) {
-        return Err(FontSvgGlyphDecodeError::UnsafeStaticSvg);
+    let mut syntax = Reader::from_str(fragment);
+    for count in 0..=100_000 {
+        if count == 100_000 {
+            return Err(FontSvgGlyphDecodeError::SvgPayloadTooLarge);
+        }
+        match syntax
+            .read_event()
+            .map_err(|_| FontSvgGlyphDecodeError::InvalidSvgXml)?
+        {
+            Event::Eof => break,
+            _ => {}
+        }
     }
-
+    let normalized = crate::renderer::static_svg::normalize_static_svg(fragment)
+        .ok_or(FontSvgGlyphDecodeError::UnsafeStaticSvg)?;
+    let fragment = normalized.as_str();
     let mut reader = Reader::from_str(fragment);
     reader.config_mut().trim_text(true);
     let mut view_box = None;
@@ -352,6 +375,7 @@ pub fn decode_font_svg_glyph_payload(
         glyph_range: options.glyph_range,
         transform_to_run: options.transform_to_run,
         view_box,
+        font_em_box: None,
         intrinsic_size: options.intrinsic_size,
         static_sanitized: true,
         script_allowed: false,
@@ -438,7 +462,7 @@ pub fn lower_font_native_glyph_sidecars(
     resources: &mut ResourceArena,
     fonts: &[EmbeddedFontFace<'_>],
 ) -> FontGlyphLoweringReport {
-    lower_font_native_glyph_sidecars_excluding(root, resources, fonts, &HashSet::new())
+    lower_font_native_glyph_sidecars_excluding(root, resources, fonts, &HashSet::new(), None)
 }
 
 /// common shaping이 이미 정확한 GlyphRun alternative를 소유한 text source는
@@ -449,11 +473,13 @@ pub(crate) fn lower_font_native_glyph_sidecars_excluding(
     resources: &mut ResourceArena,
     fonts: &[EmbeddedFontFace<'_>],
     claimed_glyph_run_sources: &HashSet<u32>,
+    image_pool: Option<&ImageResourcePool>,
 ) -> FontGlyphLoweringReport {
     let mut lowerer = FontGlyphLowerer {
         resources,
         fonts,
         claimed_glyph_run_sources,
+        image_pool,
         report: FontGlyphLoweringReport::default(),
         next_text_source_id: 0,
         emitted_sidecars: 0,
@@ -471,6 +497,7 @@ struct FontGlyphLowerer<'a, 'font> {
     resources: &'a mut ResourceArena,
     fonts: &'a [EmbeddedFontFace<'font>],
     claimed_glyph_run_sources: &'a HashSet<u32>,
+    image_pool: Option<&'a ImageResourcePool>,
     report: FontGlyphLoweringReport,
     next_text_source_id: u32,
     emitted_sidecars: usize,
@@ -498,7 +525,9 @@ impl FontGlyphLowerer<'_, '_> {
                     self.lower_node(child);
                 }
             }
-            LayerNodeKind::ClipRect { child, .. } => self.lower_node(child),
+            LayerNodeKind::ClipRect { child, .. } | LayerNodeKind::ClipPath { child, .. } => {
+                self.lower_node(child)
+            }
             LayerNodeKind::Leaf { ops } => self.lower_leaf(ops),
         }
     }
@@ -506,7 +535,13 @@ impl FontGlyphLowerer<'_, '_> {
     fn lower_leaf(&mut self, ops: &mut Vec<PaintOp>) {
         let mut lowered = Vec::with_capacity(ops.len());
         for op in ops.drain(..) {
-            if let PaintOp::TextRun { bbox, run, source } = op {
+            if let PaintOp::TextRun {
+                bbox,
+                run,
+                source,
+                paint_transform,
+            } = op
+            {
                 let source = source.unwrap_or_else(|| {
                     crate::paint::TextSourceSpan::for_text_run(self.next_text_source_id, &run)
                 });
@@ -522,15 +557,18 @@ impl FontGlyphLowerer<'_, '_> {
                     bbox,
                     run,
                     source: Some(source),
+                    paint_transform,
                 });
                 if let Some(glyph_run) = glyph_run {
                     lowered.push(PaintOp::GlyphRun {
+                        paint_transform,
                         bbox,
                         run: Box::new(glyph_run),
                     });
                 }
                 if let Some(sidecar) = sidecar {
                     lowered.push(PaintOp::GlyphOutline {
+                        paint_transform,
                         bbox,
                         outline: Box::new(sidecar),
                     });
@@ -639,8 +677,13 @@ impl FontGlyphLowerer<'_, '_> {
             return None;
         }
 
+        let visual_positions = crate::renderer::text_direction::VisualTextPositions::for_style(
+            &run.text,
+            &producer_positions,
+            &run.style,
+        );
         let units_per_em = f64::from(face.units_per_em());
-        if units_per_em <= 0.0 || !run.style.font_size.is_finite() || run.style.font_size <= 0.0 {
+        if units_per_em <= 0.0 || !super::font::glyph_font_size_is_portable(run.style.font_size) {
             self.report.rejected_glyph_runs += 1;
             return None;
         }
@@ -652,8 +695,17 @@ impl FontGlyphLowerer<'_, '_> {
         let mut utf16_offset = 0_u32;
         let mut max_advance_delta_px = 0.0_f64;
         for (index, character) in characters.iter().copied().enumerate() {
+            let glyph_character = if visual_positions
+                .as_ref()
+                .and_then(|p| p.span_scope(index, index + 1))
+                .is_some_and(|(_, _, rtl)| rtl)
+            {
+                unicode_bidi_mirroring::get_mirrored(character).unwrap_or(character)
+            } else {
+                character
+            };
             let Some(glyph_id) = face
-                .glyph_index(character)
+                .glyph_index(glyph_character)
                 .filter(|glyph_id| glyph_id.0 != 0)
             else {
                 self.report.rejected_glyph_runs += 1;
@@ -673,7 +725,10 @@ impl FontGlyphLowerer<'_, '_> {
                 max_advance_delta_px.max((producer_advance - nominal_advance).abs());
             glyph_ids.push(u32::from(glyph_id.0));
             positions.push(LayerPoint {
-                x: producer_positions[index],
+                x: visual_positions
+                    .as_ref()
+                    .and_then(|p| p.span_origin(index, index + 1))
+                    .unwrap_or(producer_positions[index]),
                 y: 0.0,
             });
             advances.push(LayerVector {
@@ -798,7 +853,7 @@ impl FontGlyphLowerer<'_, '_> {
             shape_key: ShapeKey {
                 font_instance: FontInstanceKey {
                     face_key,
-                    size_px: run.style.font_size,
+                    size_px: run.style.effective_font_size(),
                     variations: Vec::new(),
                     synthetic_bold: false,
                     synthetic_italic: false,
@@ -861,7 +916,7 @@ impl FontGlyphLowerer<'_, '_> {
         }
         let char_shape_id = run.char_shape_id?;
         let language_index = crate::renderer::style_resolver::detect_lang_category(character);
-        let font = self.fonts.iter().find(|font| {
+        let font = *self.fonts.iter().find(|font| {
             font.char_shape_id == char_shape_id && font.language_index == language_index
         })?;
         self.report.attempted_runs += 1;
@@ -892,40 +947,23 @@ impl FontGlyphLowerer<'_, '_> {
             bbox,
         );
         bitmap_options.baseline_y = run.baseline;
-        let glyph_id_u16 = ttf_parser::GlyphId(glyph_id as u16);
-        let Some(raster) = face.glyph_raster_image(glyph_id_u16, bitmap_options.pixels_per_em)
-        else {
-            self.report.rejected_runs += 1;
-            return None;
+        let bitmap = self.try_bitmap(&face, glyph_id, &bitmap_options);
+        let svg = if bitmap.is_none() {
+            self.try_svg(&font, glyph_id, source_range, bbox, run)
+        } else {
+            None
         };
-        let encoded_bytes = raster.data.len();
-        let decoded_pixels = u64::from(raster.width) * u64::from(raster.height);
-        if self.encoded_resource_bytes.saturating_add(encoded_bytes)
-            > MAX_FONT_NATIVE_ENCODED_BYTES_PER_PAGE
-            || self.decoded_resource_pixels.saturating_add(decoded_pixels)
-                > MAX_FONT_NATIVE_DECODED_PIXELS_PER_PAGE
-        {
-            self.report.rejected_runs += 1;
-            return None;
-        }
-        let bitmap = decode_font_bitmap_glyph_payload(
-            font.bytes,
-            font.face_index,
-            glyph_id,
-            &bitmap_options,
-            self.resources,
-        )
-        .ok();
         let payload_kind = if bitmap.is_some() {
             self.report.emitted_bitmap_glyphs += 1;
-            self.emitted_sidecars += 1;
-            self.encoded_resource_bytes += encoded_bytes;
-            self.decoded_resource_pixels += decoded_pixels;
             GlyphOutlinePayloadKind::BitmapGlyph
+        } else if svg.is_some() {
+            self.report.emitted_svg_glyphs += 1;
+            GlyphOutlinePayloadKind::SvgGlyph
         } else {
             self.report.rejected_runs += 1;
             return None;
         };
+        self.emitted_sidecars += 1;
 
         let equivalence_group = format!("text-{text_source_id}");
         let mut variant = PaintVariantMeta::text_run_default(equivalence_group.clone());
@@ -943,7 +981,7 @@ impl FontGlyphLowerer<'_, '_> {
             payload_kind,
             color_layers: None,
             bitmap_glyph: bitmap,
-            svg_glyph: None,
+            svg_glyph: svg,
             paint_style,
             placement,
             paths: Vec::new(),
@@ -961,6 +999,120 @@ impl FontGlyphLowerer<'_, '_> {
                 reason: Some("fontNativeGlyphPayload".to_string()),
             },
         })
+    }
+
+    fn try_bitmap(
+        &mut self,
+        face: &ttf_parser::Face<'_>,
+        glyph_id: u32,
+        options: &FontBitmapGlyphDecodeOptions,
+    ) -> Option<BitmapGlyphPayload> {
+        let glyph_id = ttf_parser::GlyphId(u16::try_from(glyph_id).ok()?);
+        let raster = face.glyph_raster_image(glyph_id, options.pixels_per_em)?;
+        let pixels = u64::from(raster.width) * u64::from(raster.height);
+        // Keep the existing aggregate guard before PNG decoding. A saturated
+        // page must not repeatedly decompress later rejected glyph strikes.
+        if !self.page_budget_allows(raster.data.len(), pixels) {
+            return None;
+        }
+        let mut payload = validate_bitmap_payload(face, glyph_id, &raster, options).ok()?;
+        // 검증을 마친 뒤에만 실제 쪽에 등록한다. 임시 arena는 필요하지 않다.
+        payload.image_ref = self
+            .resources
+            .intern_image_bytes_with_pool(raster.data, self.image_pool);
+        self.encoded_resource_bytes += raster.data.len();
+        self.decoded_resource_pixels += pixels;
+        Some(payload)
+    }
+
+    fn try_svg(
+        &mut self,
+        font: &EmbeddedFontFace<'_>,
+        glyph_id: u32,
+        source_range: TextSourceRange,
+        bbox: BoundingBox,
+        run: &crate::renderer::render_tree::TextRunNode,
+    ) -> Option<SvgGlyphPayload> {
+        if !self.page_budget_allows(1, 0) {
+            return None;
+        }
+        let mut scratch = ResourceArena::default();
+        let mut payload = decode_font_svg_glyph_payload(
+            font.bytes,
+            font.face_index,
+            glyph_id,
+            &FontSvgGlyphDecodeOptions::new(source_range, GlyphRange::new(0, 1)),
+            &mut scratch,
+        )
+        .ok()?;
+        let fragment = scratch.svg_fragment(payload.svg_ref)?;
+        if !self.page_budget_allows(fragment.len(), 0)
+            || (payload.view_box.width - payload.view_box.height).abs() > f64::EPSILON
+        {
+            return None;
+        }
+        // OpenType SVG starts at the baseline with a unitsPerEm-square
+        // viewport. A square viewBox maps uniformly to font_size pixels.
+        // Root sizing/transforms and nested viewports need a separate proof.
+        let mut reader = Reader::from_str(fragment);
+        let mut svg_count = 0;
+        loop {
+            match reader.read_event().ok()? {
+                Event::Start(element) | Event::Empty(element)
+                    if element.name().as_ref().eq_ignore_ascii_case("svg") =>
+                {
+                    svg_count += 1;
+                    if svg_count > 1 {
+                        return None;
+                    }
+                    for attribute in element.attributes().with_checks(true) {
+                        let attribute = attribute.ok()?;
+                        if [
+                            "x",
+                            "y",
+                            "width",
+                            "height",
+                            "transform",
+                            "style",
+                            "clip",
+                            "overflow",
+                        ]
+                        .iter()
+                        .any(|name| attribute.key.as_ref().eq_ignore_ascii_case(name))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        if svg_count != 1 {
+            return None;
+        }
+        payload.font_em_box = Some(BoundingBox::new(
+            bbox.x,
+            bbox.y + run.baseline,
+            run.style.effective_font_size(),
+            run.style.effective_font_size(),
+        ));
+        if !payload.has_static_sanitized_contract() {
+            return None;
+        }
+        payload.svg_ref = self.resources.intern_svg_fragment(fragment);
+        self.encoded_resource_bytes += fragment.len();
+        Some(payload)
+    }
+
+    fn page_budget_allows(&self, encoded_bytes: usize, decoded_pixels: u64) -> bool {
+        self.encoded_resource_bytes
+            .checked_add(encoded_bytes)
+            .is_some_and(|total| total <= MAX_FONT_NATIVE_ENCODED_BYTES_PER_PAGE)
+            && self
+                .decoded_resource_pixels
+                .checked_add(decoded_pixels)
+                .is_some_and(|total| total <= MAX_FONT_NATIVE_DECODED_PIXELS_PER_PAGE)
     }
 }
 
@@ -1170,7 +1322,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_lowering_rejects_unsafe_font_document_without_interning_it() {
+    fn svg_lowering_ignores_restricted_script_and_preserves_valid_artwork() {
         let mut resources = ResourceArena::default();
         let result = decode_font_svg_glyph_payload(
             fixture_font(),
@@ -1183,11 +1335,11 @@ mod tests {
             &mut resources,
         );
 
-        assert!(matches!(
-            result,
-            Err(FontSvgGlyphDecodeError::UnsafeStaticSvg)
-        ));
-        assert_eq!(resources.svg_count(), 0);
+        let payload = result.expect("OpenType ignores restricted script subtrees");
+        let fragment = resources.svg_fragment(payload.svg_ref).unwrap();
+        assert!(!fragment.contains("script"));
+        assert!(fragment.contains("M0 0H16V16H0Z"));
+        assert_eq!(resources.svg_count(), 1);
     }
 
     #[test]

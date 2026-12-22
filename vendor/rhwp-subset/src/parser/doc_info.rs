@@ -16,7 +16,7 @@ use crate::model::document::{DocInfo, DocProperties, RawRecord};
 use crate::model::style::{
     Alignment, BorderFill, BorderLine, BorderLineType, Bullet, CenterLine, CharShape, DiagonalLine,
     Fill, FillType, Font, GradientFill, ImageFill, ImageFillMode, LineSpacingType, Numbering,
-    NumberingHead, ParaShape, SolidFill, Style, TabDef, TabItem, UnderlineType,
+    NumberingHead, ParaShape, SolidFill, Style, TabDef, TabItem, UnderlineType, NUMBERING_LEVELS,
 };
 
 /// DocInfo 파싱 에러
@@ -170,16 +170,39 @@ pub fn parse_doc_info(data: &[u8]) -> Result<(DocInfo, DocProperties), DocInfoEr
 /// HWPX 는 같은 값을 `settings.xml` 의
 /// `<config:config-item name="PrintMethod">` 로 싣는다.
 fn parse_doc_data_print_method(data: &[u8]) -> Option<u32> {
+    doc_data_value(data, crate::model::document::HWP5_DOC_DATA_KEY_PRINT_METHOD)
+}
+
+/// [Issue #10423] `HWPTAG_DOC_DATA` 의 `(u32 key, u32 value)` 목록에서 `key` 의 값을 찾는다.
+/// 항목이 없으면 `None`.
+pub(crate) fn doc_data_value(data: &[u8], key: u32) -> Option<u32> {
     data.chunks_exact(8)
-        .find(|kv| {
-            u32::from_le_bytes([kv[0], kv[1], kv[2], kv[3]])
-                == crate::model::document::HWP5_DOC_DATA_KEY_PRINT_METHOD
-        })
+        .find(|kv| u32::from_le_bytes([kv[0], kv[1], kv[2], kv[3]]) == key)
         .map(|kv| u32::from_le_bytes([kv[4], kv[5], kv[6], kv[7]]))
 }
 
+/// `HWPTAG_DOCUMENT_PROPERTIES` 본디 크기(구역 수·시작 번호 6개·캐럿 3개).
+const DOCUMENT_PROPERTIES_LEN: usize = 26;
+/// 한글 2024 가 열기 암호를 걸어 저장한 문서는 문서 속성 26바이트 앞에 256바이트가 더 붙는다.
+const HANGUL2024_PASSWORD_PREFIX_LEN: usize = 256;
+
+/// `HWPTAG_DOCUMENT_PROPERTIES` 레코드 안에서 구역 수(첫 필드)가 시작하는 자리.
+///
+/// 한글 2024 열기 암호 저장본(`samples/hwp3-sample16-hwp5-2024-password-123456.hwp`)은
+/// 레코드가 282바이트이고 뒤 26바이트가 문서 속성이다. 앞 256바이트를 문서 속성으로 읽으면
+/// 구역 수 48830·쪽 시작 번호 48830·각주 시작 번호 36542 가 되고, 저장할 때 구역 수와 캐럿을
+/// 그 256바이트 위에 덮어쓴다. 파서와 저장기가 이 자리를 함께 쓴다.
+pub(crate) fn document_properties_fields_offset(record_len: usize) -> usize {
+    if record_len == HANGUL2024_PASSWORD_PREFIX_LEN + DOCUMENT_PROPERTIES_LEN {
+        HANGUL2024_PASSWORD_PREFIX_LEN
+    } else {
+        0
+    }
+}
+
 fn parse_document_properties(data: &[u8]) -> Result<DocProperties, DocInfoError> {
-    let mut r = ByteReader::new(data);
+    // 레코드 원본(`raw_data`)은 앞 256바이트까지 그대로 둔다.
+    let mut r = ByteReader::new(&data[document_properties_fields_offset(data.len())..]);
     Ok(DocProperties {
         raw_data: Some(data.to_vec()),
         section_count: r.read_u16().unwrap_or(1),
@@ -294,12 +317,22 @@ pub(crate) fn parse_face_name(data: &[u8]) -> Result<Font, DocInfoError> {
         .read_hwp_string()
         .map_err(|e| DocInfoError::IoError(e.to_string()))?;
 
-    let alt_name = if attr & 0x80 != 0 {
-        let _alt_type = r.read_u8().unwrap_or(0);
-        r.read_hwp_string().ok()
+    let subst_font = if attr & 0x80 != 0 {
+        let font_type = r.read_u8().unwrap_or(0);
+        r.read_hwp_string()
+            .ok()
+            .map(|face| crate::model::style::SubstFont {
+                face,
+                font_type,
+                ..Default::default()
+            })
     } else {
         None
     };
+    // HWP table 19's alternative face has its own type byte. Normalize it at
+    // this producer so layout, paint and HWPX save consume the same fallback.
+    // Keep the existing alt_name API; HWP3 uses that field for source identity.
+    let alt_name = subst_font.as_ref().map(|font| font.face.clone());
 
     let type_info = if attr & 0x40 != 0 {
         let mut bytes = [0u8; 10];
@@ -333,8 +366,8 @@ pub(crate) fn parse_face_name(data: &[u8]) -> Result<Font, DocInfoError> {
         alt_name,
         type_info,
         default_name,
-        // HWP5 FACE_NAME 에는 HWPX substFont 개념이 없다.
-        subst_font: None,
+        subst_font,
+        native_program: None,
     })
 }
 
@@ -391,6 +424,8 @@ fn parse_border_fill(data: &[u8]) -> Result<BorderFill, DocInfoError> {
         center_line: CenterLine::from_hwp_attr(attr),
         fill,
         three_d: false,
+        // bit13의 중심선 문맥에서는 bit10이 방향 표현에 사용된다.
+        break_cell_separate_line: attr & (1 << 10) != 0 && attr & (1 << 13) == 0,
     })
 }
 
@@ -530,14 +565,35 @@ pub(crate) fn parse_fill(r: &mut ByteReader) -> Fill {
     fill
 }
 
-/// 취소선 모양 id(bit 26-29)가 표 27 선 종류 13종에 해당하는지 판정한다.
+/// [#8423] 파일 버전 5.0.2.4의 글자 모양 취소선 비트 값 1은 취소선이 아니다.
 ///
-/// 한컴은 취소선이 없는 문자에도 취소선 비트(bit 18-20)에 1을 넣으므로 비트만으로는
-/// 판정할 수 없고, 취소선이 없으면 모양 id에 선 종류가 아닌 placeholder(15 등)가
-/// 들어온다. HWPX의 `shape="3D"`와 같은 역할이다 (`hwpx::header::is_real_strike_shape`).
-/// 알 수 없는 값은 fail-closed로 no-strike 처리한다.
-fn is_real_strike_shape_id(shape: u8) -> bool {
-    shape <= 12
+/// 같은 70바이트 레코드·같은 `attr`(bit 18-20 = 1, bit 26-29 = 0)를 한/글 2020
+/// (11.0.0.9136)이 HWPX로 변환한 결과가 파일 버전에 따라 갈린다.
+/// - 5.0.2.4(7.5.12.629·631 저장) 2건: `strikeout shape="NONE"`. 30396 권고문의 독립
+///   Print에도 표 숫자 위 선이 없다.
+/// - 5.0.2.2(7.0.1.215)·5.0.2.5(7.5.12.674·754) 3건, 5.1.1.0(2024) 1건: `shape="SOLID"`,
+///   5.0.2.5 문서의 Print에는 실제 취소선이 있다.
+///
+/// 확인한 5.0.2.4 경계만 해제하고 원본 `attr`·`raw_data`는 보존한다. 다른 버전과
+/// 2 이상의 비트 값은 근거가 없어 기존 판정을 유지한다.
+pub(crate) fn apply_v5024_strike_bits(
+    char_shapes: &mut [CharShape],
+    version: &crate::parser::header::HwpVersion,
+) {
+    let hangul_2007_5024 = (
+        version.major,
+        version.minor,
+        version.build,
+        version.revision,
+    ) == (5, 0, 2, 4);
+    if !hangul_2007_5024 {
+        return;
+    }
+    for cs in char_shapes {
+        if (cs.attr >> 18) & 0x07 == 1 {
+            cs.strikethrough = false;
+        }
+    }
 }
 
 fn parse_char_shape(data: &[u8]) -> Result<CharShape, DocInfoError> {
@@ -593,25 +649,12 @@ fn parse_char_shape(data: &[u8]) -> Result<CharShape, DocInfoError> {
         0
     };
 
-    // 5.0.3.0 이후: 취소선 색
-    let strike_color = if r.remaining() >= 4 {
-        r.read_color_ref().unwrap_or(0)
-    } else {
-        0
-    };
+    // 5.0.3.0 이후에 저장되는 COLORREF의 0은 검정이다.
+    let stored_strike_color = r.read_color_ref().ok();
 
     // 속성 비트 해석
     let italic = (attr & 0x01) != 0;
     let bold = (attr & 0x02) != 0;
-
-    // 밑줄 종류 (bit 2-3)
-    // HWP 스펙: 0=없음, 1=글자 아래, 3=글자 위
-    // 값 2는 스펙에 정의되지 않음 (상위 버전 HWP에서 기본값으로 사용되는 경우 있음)
-    let underline_type = match (attr >> 2) & 0x03 {
-        1 => UnderlineType::Bottom,
-        3 => UnderlineType::Top,
-        _ => UnderlineType::None, // 0 및 정의되지 않은 값 2는 없음으로 처리
-    };
 
     // hwplib 기준 비트 위치: 8-10=outline, 11-12=shadow, 13=emboss, 14=engrave
     let outline_type = ((attr >> 8) & 0x07) as u8;
@@ -628,15 +671,33 @@ fn parse_char_shape(data: &[u8]) -> Result<CharShape, DocInfoError> {
     let emphasis_dot = ((attr >> 21) & 0x0F) as u8;
     // 취소선 모양 (bit 26-29, 표 27 선 종류)
     let strike_shape = ((attr >> 26) & 0x0F) as u8;
-    // 취소선 여부 (bit 18-20). 비트만으로는 판정할 수 없어 모양 id를 함께 본다
-    // (is_real_strike_shape_id 참고).
-    let strikethrough = (attr >> 18) & 0x07 != 0 && is_real_strike_shape_id(strike_shape);
+    // 취소선 여부 (bit 18-20). 비트만으로는 판정할 수 없어 모양 id를 함께 본다.
+    let strikethrough =
+        (attr >> 18) & 0x07 != 0 && CharShape::is_character_line_shape_id(strike_shape);
+    let strike_color = stored_strike_color.unwrap_or(if strikethrough { text_color } else { 0 });
+    // #10416 한/글 2024는 CENTER를 위치 2에 기록한다. 같은 위치에 일반 취소선을
+    // 복제하기도 하고 선이 없으면 모양 15를 쓴다. 복제본을 별도 밑줄로 노출하면
+    // 취소선을 꺼도 선이 남는다. 모양과 색이 독립적인 경우에만 두 속성을 보존한다.
+    let position = (attr >> 2) & 3;
+    let mirrored_strike = strikethrough
+        && (attr >> 18) & 0x07 == 1
+        && strike_shape == underline_shape
+        && stored_strike_color.is_none_or(|color| color == underline_color);
+    let underline_type = if position == 2
+        && CharShape::is_character_line_shape_id(underline_shape)
+        && !mirrored_strike
+    {
+        UnderlineType::Center
+    } else {
+        crate::serializer::hwpx::char_shape_tables::underline_type_from_bits(position)
+    };
     // 커닝 여부 (bit 30)
     let kerning = (attr & (1 << 30)) != 0;
     // 글꼴에 어울리는 빈칸 사용 여부 (bit 25)
     let use_font_space = (attr & (1 << 25)) != 0;
 
     Ok(CharShape {
+        text_paint: None,
         raw_data: None,
         font_ids,
         ratios,
@@ -773,6 +834,16 @@ fn parse_para_shape(data: &[u8]) -> Result<ParaShape, DocInfoError> {
     } else {
         0
     };
+    // [#8352] 한/글은 «최소» 줄간격을 5.0.2.5 필드(attr3 종류 3 + `line_spacing_v2`)에만 두고
+    // 구 필드에는 비율 100 을 자리표시로 남긴다. 다른 종류는 두 필드가 같다.
+    let (line_spacing_type, line_spacing) = if attr3 & 0x1f == 3 {
+        (
+            LineSpacingType::Minimum,
+            i32::try_from(line_spacing_v2).unwrap_or(i32::MAX),
+        )
+    } else {
+        (line_spacing_type, line_spacing)
+    };
 
     // [#2734] 말미 4바이트(payload offset 54~57) = 개요 수준(0~9 = 1수준~10수준).
     // attr1 bit25~27 은 3비트라 한컴이 6 에서 포화시키므로 8~10수준은 이 필드에만 남는다.
@@ -821,6 +892,7 @@ fn parse_para_shape(data: &[u8]) -> Result<ParaShape, DocInfoError> {
         // HWP5 원본에는 HWPX 표기 구분이 없다 — switch 형태로 방출한다 (#4898).
         hwpx_plain_para_margin: false,
         hwpx_plain_para_margin_physical: false,
+        hwpx_default_horizontal_margins: None,
     })
 }
 
@@ -828,49 +900,72 @@ fn parse_para_shape(data: &[u8]) -> Result<ParaShape, DocInfoError> {
 fn parse_numbering(data: &[u8]) -> Result<Numbering, DocInfoError> {
     let mut r = ByteReader::new(data);
     let mut numbering = Numbering::default();
+    numbering.level_start_numbers = [1; NUMBERING_LEVELS];
 
     // 수준별(1~7) 문단 머리 정보 + 번호 형식 문자열
     for level in 0..7 {
-        // 문단 머리 정보 (표 41: 12바이트)
-        let attr = r.read_u32().unwrap_or(0);
-        let width_adjust = r.read_i16().unwrap_or(0);
-        let text_distance = r.read_i16().unwrap_or(0);
-        let char_shape_id = r.read_u32().unwrap_or(0);
-
-        let number_format = ((attr >> 5) & 0x0F) as u8;
-        numbering.heads[level] = NumberingHead {
-            attr,
-            width_adjust,
-            text_distance,
-            char_shape_id,
-            number_format,
-        };
-
-        // 번호 형식 문자열 (가변 길이)
-        let format_len = r.read_u16().unwrap_or(0) as usize;
-        if format_len > 0 {
-            let mut format_str = String::new();
-            for _ in 0..format_len {
-                let ch = r.read_u16().unwrap_or(0);
-                if ch > 0 {
-                    if let Some(c) = char::from_u32(ch as u32) {
-                        format_str.push(c);
-                    }
-                }
-            }
-            numbering.level_formats[level] = format_str;
-        }
+        read_numbering_level(&mut r, &mut numbering, level);
     }
 
     // 시작 번호
     numbering.start_number = r.read_u16().unwrap_or(1);
 
-    // 수준별 시작번호 (5.0.2.5 이상, 7회 반복)
-    for level in 0..7 {
-        numbering.level_start_numbers[level] = r.read_u32().unwrap_or(1);
+    // 수준별 시작번호 (5.0.2.5 이상, 7회 반복).
+    // 5.0.2.5 미만 레코드는 시작 번호에서 끝난다. 한/글은 그 시작 번호를 1수준 시작번호로 쓰고
+    // 나머지 수준은 1부터 센다 (#10073).
+    if r.remaining() >= 4 {
+        for level in 0..7 {
+            numbering.level_start_numbers[level] = r.read_u32().unwrap_or(1);
+        }
+    } else if numbering.start_number > 0 {
+        numbering.level_start_numbers[0] = u32::from(numbering.start_number);
+    }
+
+    // 한/글 5.1 이상은 8~10수준을 같은 꼴(머리 정보·형식 문자열 3회, 시작 번호 3회)로 덧붙인다.
+    // 없는 레코드(5.0.x)의 8~10수준은 형식 없는 빈 수준이다.
+    if !r.is_empty() {
+        for level in 7..NUMBERING_LEVELS {
+            read_numbering_level(&mut r, &mut numbering, level);
+        }
+        for level in 7..NUMBERING_LEVELS {
+            numbering.level_start_numbers[level] = r.read_u32().unwrap_or(1);
+        }
     }
 
     Ok(numbering)
+}
+
+/// 번호 정의 한 수준의 문단 머리 정보(표 41: 12바이트)와 번호 형식 문자열.
+fn read_numbering_level(r: &mut ByteReader, numbering: &mut Numbering, level: usize) {
+    let attr = r.read_u32().unwrap_or(0);
+    let width_adjust = r.read_i16().unwrap_or(0);
+    let text_distance = r.read_i16().unwrap_or(0);
+    let char_shape_id = r.read_u32().unwrap_or(0);
+
+    // 1~10수준 모두 번호 형식의 다섯 비트(甲 = 16 포함)를 보존한다.
+    let number_format = ((attr >> 5) & 0x1F) as u8;
+    numbering.heads[level] = NumberingHead {
+        attr,
+        width_adjust,
+        text_distance,
+        char_shape_id,
+        number_format,
+    };
+
+    // 번호 형식 문자열 (가변 길이)
+    let format_len = r.read_u16().unwrap_or(0) as usize;
+    if format_len > 0 {
+        let mut format_str = String::new();
+        for _ in 0..format_len {
+            let ch = r.read_u16().unwrap_or(0);
+            if ch > 0 {
+                if let Some(c) = char::from_u32(ch as u32) {
+                    format_str.push(c);
+                }
+            }
+        }
+        numbering.level_formats[level] = format_str;
+    }
 }
 
 /// HWPTAG_BULLET 파싱 (표 44: 글머리표)
@@ -908,6 +1003,7 @@ fn parse_bullet(data: &[u8]) -> Result<Bullet, DocInfoError> {
         char_shape_id,
         bullet_char,
         image_bullet,
+        hwpx_image_without_ref: false,
         image_data,
         check_bullet_char,
         raw_para_head: None,

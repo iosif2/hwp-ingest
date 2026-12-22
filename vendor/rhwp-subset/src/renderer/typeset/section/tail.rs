@@ -1,4 +1,5 @@
 //! 구역 문단 처리의 absorb_section_tail 단계. 조건·예약·발행 순서를 유지한다.
+use crate::renderer::typeset::paragraph::stored_lines::stored_tail_boundary_invalidated_at_current_flow;
 use crate::renderer::typeset::{
     hwpunit_to_px, is_para_topbottom_float, is_synthetic_line_seg, para_has_visible_text,
     paragraph_saved_visible_bounds, paragraph_saved_vpos_reset_starts_new_page_after,
@@ -19,6 +20,59 @@ impl TypesetEngine {
         para_style_break: bool,
         force_page_break: bool,
     ) -> bool {
+        match self.absorb_section_tail_with_storage(
+            st,
+            para_idx,
+            para,
+            paragraphs,
+            styles,
+            has_table,
+            last_content_para_idx,
+            para_style_break,
+            force_page_break,
+            &crate::storage::Unbounded,
+        ) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(super) fn absorb_section_tail_with_storage<S: crate::storage::Storage>(
+        &self,
+        st: &mut TypesetState,
+        para_idx: usize,
+        para: &Paragraph,
+        paragraphs: &[Paragraph],
+        styles: &ResolvedStyleSet,
+        has_table: bool,
+        last_content_para_idx: Option<usize>,
+        para_style_break: bool,
+        force_page_break: bool,
+        storage: &S,
+    ) -> Result<bool, S::Error> {
+        // 조기 흡수 전에 실제 paint와 같은 각주 경계를 조회한다.
+        // 원본 프레임의 소속과 현재 fit을 분리하며 뒤 flow도 같은 예약을 소비한다.
+        st.prepare_saved_empty_run(para_idx, paragraphs, styles, self.dpi, |st| {
+            crate::renderer::typeset::notes::footnotes::measure::BodyFootnoteMeasure {
+                engine: self,
+                styles,
+            }
+            .stored_current_area_height(st, paragraphs)
+        });
+        if st.saved_empty_run_contains(para_idx) {
+            // 실제 줄 상자를 fit/이월한다. 저장 reset 앞이라는 이유로
+            // 줄의 물리 점유를 감추지 않는다.
+            return Ok(false);
+        }
+        // 이어받기 컷이 이미 다음 쪽을 열었다면 빈 줄도 그 쪽의 점유다.
+        // 뒤의 같은 저장 리셋을 앞 쪽 꼬리로 해석해 줄 상자를 숨기지 않는다.
+        if para.text.is_empty()
+            && para.controls.is_empty()
+            && para_idx + 1 < paragraphs.len()
+            && st.stored_paragraph_boundary_already_open(paragraphs, para_idx + 1)
+        {
+            return Ok(false);
+        }
         // [Task #359] 단독 항목 페이지 차단:
         // 다음 pi 가 vpos-reset 가드를 발동할 예정이고 현재 pi 가 잔여 공간 부족으로
         // 새 페이지를 시작하면 단독 항목 페이지가 발생.
@@ -44,6 +98,11 @@ impl TypesetEngine {
                     next_para,
                     st.col_count,
                     st.profile.hwp3_layout(),
+                ) && !stored_tail_boundary_invalidated_at_current_flow(
+                    st,
+                    paragraphs,
+                    para_idx + 1,
+                    styles,
                 )
             }
         } else {
@@ -72,10 +131,15 @@ impl TypesetEngine {
                         st.col_count,
                         st.profile.hwp3_layout(),
                     )
+                    && !stored_tail_boundary_invalidated_at_current_flow(
+                        st,
+                        paragraphs,
+                        para_idx + 2,
+                        styles,
+                    )
             };
         if tail_before_break_through_empty {
             st.allow_tail_safety_margin_once();
-            st.allow_tail_footnote_margin_once();
             st.reserve_saved_tail_bounds(paragraph_saved_visible_bounds(para, 0, self.dpi));
         }
 
@@ -102,8 +166,32 @@ impl TypesetEngine {
                 let mut idx = para_idx + 1;
                 let mut prev = para;
                 let mut found = false;
+                let mut empty_advance_hu: i32 = para
+                    .line_segs
+                    .iter()
+                    .map(|line| line.line_height.saturating_add(line.line_spacing))
+                    .sum();
+                let spacing_before = |p: &Paragraph| {
+                    styles
+                        .para_styles
+                        .get(p.para_shape_id as usize)
+                        .map_or(0.0, |style| style.spacing_before)
+                };
+                let mut run_spacing_before_px = spacing_before(para);
+                let run_absorbed_before = para_idx > 0
+                    && paragraphs[para_idx - 1].text.is_empty()
+                    && paragraphs[para_idx - 1].controls.is_empty()
+                    && st.hidden_empty_paras.contains(&(para_idx - 1));
                 while let Some(next_para) = paragraphs.get(idx) {
                     if next_para.text.is_empty() && next_para.controls.is_empty() {
+                        run_spacing_before_px += spacing_before(next_para);
+                        empty_advance_hu = empty_advance_hu.saturating_add(
+                            next_para
+                                .line_segs
+                                .iter()
+                                .map(|line| line.line_height.saturating_add(line.line_spacing))
+                                .sum(),
+                        );
                         prev = next_para;
                         idx += 1;
                         continue;
@@ -117,17 +205,54 @@ impl TypesetEngine {
                     );
                     // 글이 있는 문단은 앞 빈 줄의 뒤쪽 경계다. 그 문단 다음의
                     // reset을 앞당겨 적용하면 실제 본문 앞 빈 줄의 점유가 사라진다.
-                    found = reset_after_empty_run;
+                    found = reset_after_empty_run
+                        && !(st.col_count == 1
+                            && crate::renderer::pagination::reconsider_synthetic_text_page_break(
+                                next_para,
+                                &st.current_items,
+                                &st.hidden_empty_paras,
+                                st.hide_empty_line,
+                                st.hidden_line_reflow_active,
+                                st.available_height()
+                                    - st.current_height
+                                    - hwpunit_to_px(empty_advance_hu, self.dpi),
+                                self.dpi,
+                            ))
+                        && !stored_tail_boundary_invalidated_at_current_flow(
+                            st, paragraphs, idx, styles,
+                        )
+                        // [#10224] 흡수는 빈 꼬리 줄만 남는 쪽을 막는 것이다. 빈 줄 묶음이
+                        // 남은 본문에 들어가면 그 줄은 원본에서도 이 쪽을 점유하므로 숨기지
+                        // 않는다. 숨기면 비운 자리에 reset 뒤 개체가 들어가 앞 쪽에 남는다
+                        // (산업안전보건교육 요령 8쪽: 빈 줄 끝 868.8px, 「참고2」 표 47.7px,
+                        // 본문 914.7px → 한/글은 표를 다음 쪽에 둔다).
+                        // 마지막 줄은 뒤 줄간격이 아니라 줄 높이 끝까지 들어가야 한다
+                        // (음수 줄간격 빈 줄: 인구동향 10쪽 끝 939.6 + 줄 높이 13.3 > 948.7).
+                        // 흡수는 묶음 단위다. 앞 빈 줄을 이 규칙으로 이미 숨겼으면 뒤
+                        // 빈 줄도 남은 묶음만으로 다시 재지 않는다.
+                        && (run_absorbed_before
+                            || st.current_height
+                                + run_spacing_before_px
+                                + hwpunit_to_px(
+                                    empty_advance_hu.saturating_sub(
+                                        prev.line_segs.last().map_or(0, |line| line.line_spacing),
+                                    ),
+                                    self.dpi,
+                                )
+                                > st.available_height());
                     break;
                 }
                 found
             };
         if empty_tail_bridge_to_reset {
-            st.hide_empty_paragraph(para_idx);
-            st.append_item(PageItem::FullParagraph {
-                para_index: para_idx,
-            });
-            return true;
+            st.hide_empty_paragraph_with_storage(para_idx, storage)?;
+            st.append_item_with_storage(
+                PageItem::FullParagraph {
+                    para_index: para_idx,
+                },
+                storage,
+            )?;
+            return Ok(true);
         }
 
         // [#7288] **앞 프레임에 속한 빈 문단이 새 프레임의 첫 줄을 밀지 않는다.**
@@ -156,6 +281,12 @@ impl TypesetEngine {
             && (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
             && para.text.is_empty()
             && para.controls.is_empty()
+            && !stored_tail_boundary_invalidated_at_current_flow(
+                st,
+                paragraphs,
+                para_idx + 1,
+                styles,
+            )
             && paragraphs.get(para_idx + 1).is_some_and(|next_para| {
                 stored_vpos_rewinds(
                     para.line_segs
@@ -173,11 +304,14 @@ impl TypesetEngine {
                     })
             });
         if stale_frame_empty_absorbed {
-            st.hide_empty_paragraph(para_idx);
-            st.append_item(PageItem::FullParagraph {
-                para_index: para_idx,
-            });
-            return true;
+            st.hide_empty_paragraph_with_storage(para_idx, storage)?;
+            st.append_item_with_storage(
+                PageItem::FullParagraph {
+                    para_index: para_idx,
+                },
+                storage,
+            )?;
+            return Ok(true);
         }
 
         if next_will_vpos_reset {
@@ -189,19 +323,24 @@ impl TypesetEngine {
                 // 페이지 하단 vpos 를 가진 빈 문단이 다음 vpos=0 본문을 잇는 경우.
                 // fit 가능으로 emit 하더라도 뒤쪽 overflow 방어에서 빈 문단 단독 페이지로
                 // 이동할 수 있으므로, fit 판정 전에 0-높이로 흡수한다.
+                // 쪽 하단이라는 근거는 문서가 적어 둔 줄 위치다. 저장 줄이 없어 합성한
+                // 줄의 위치는 그 근거가 아니므로 실제 줄 상자로 fit 을 판정한다.
                 let page_bottom_empty_reset_bridge = para.line_segs.first().is_some_and(|seg| {
                     let body_h_hu =
                         crate::renderer::px_to_hwpunit(st.layout.body_area.height, self.dpi);
-                    seg.vertical_pos > body_h_hu * 70 / 100
+                    !is_synthetic_line_seg(seg) && seg.vertical_pos > body_h_hu * 70 / 100
                 });
                 if page_bottom_empty_reset_bridge {
-                    st.hide_empty_paragraph(para_idx);
+                    st.hide_empty_paragraph_with_storage(para_idx, storage)?;
                     if !st.current_items.is_empty() {
-                        st.append_item(PageItem::FullParagraph {
-                            para_index: para_idx,
-                        });
+                        st.append_item_with_storage(
+                            PageItem::FullParagraph {
+                                para_index: para_idx,
+                            },
+                            storage,
+                        )?;
                     }
-                    return true;
+                    return Ok(true);
                 }
 
                 // [#1648] 빈 문단이 현재 페이지에 들어가면 정상 배치한다(한글 동작 —
@@ -283,20 +422,19 @@ impl TypesetEngine {
                     // → drop 대신 현재 페이지에 0-높이로 흡수 기록(hide_empty_line 와 동일
                     //   시멘틱). 페이지를 advance 하지 않으므로 단독 빈 페이지 회귀(synam-001
                     //   등)는 발생하지 않는다.
-                    st.hide_empty_paragraph(para_idx);
-                    st.append_item(PageItem::FullParagraph {
-                        para_index: para_idx,
-                    });
-                    return true;
+                    st.hide_empty_paragraph_with_storage(para_idx, storage)?;
+                    st.append_item_with_storage(
+                        PageItem::FullParagraph {
+                            para_index: para_idx,
+                        },
+                        storage,
+                    )?;
+                    return Ok(true);
                 }
                 // height·vpos 둘 다 fit → 정상 emit (아래로 진행)
             } else {
                 // 일반 텍스트 또는 컨트롤 보유: 안전마진 1회 비활성화 (단독 텍스트 페이지 차단)
                 st.allow_tail_safety_margin_once();
-                // [Task #1725] 각주 있는 페이지의 tail 문단: 각주 안전마진(40px 버퍼)도 1회
-                // 비활성화. 한글은 tail 을 본문에 배치하는데 rhwp 각주 예약 버퍼가 tail 을 수 px
-                // 밀어 near-empty 페이지 over-pagination(국제고속선기준 258 vs 242) 을 만든다.
-                st.allow_tail_footnote_margin_once();
                 // [Task #1725 v2] 각주 없이 페이지가 수 px over-fill 되어 tail 이 밀리는 경우도
                 // 한글은 저장 tail의 본문 하단 좌표를 유지한다. 다음 fit에서 실제
                 // 저장 bottom까지의 차이만 허용하도록 bounds를 전달한다.
@@ -332,7 +470,38 @@ impl TypesetEngine {
             // 결론을 내려 닿지 못했다.
             let empty_tail_placement_is_stored =
                 para.line_segs.iter().any(|seg| !is_synthetic_line_seg(seg));
-            if next_force_break && is_curr_empty && empty_tail_placement_is_stored {
+            // [#10389] 흡수는 저장본이 빈 문단을 **앞 쪽에** 적어 둔 경우의 일이다. 빈 문단의
+            // 저장 줄 자체가 쪽 머리로 되감겨 있으면(앞 문단 저장 끝보다 작은 vpos) 한/글은
+            // 그 줄을 새 쪽에 두었고, 뒤 쪽 나누기로 쪽번호만 남은 빈 쪽이 생긴다(수성문화재단
+            // 경영평가 편람 pi=40, vpos 300 → 한컴 2020·2024 Print 모두 빈 3쪽). 현재 흐름이
+            // 그 저장 경계와 어긋났으면 기록을 근거로 삼지 않고 종전 흡수를 따른다.
+            // 되감긴 첫 줄 vpos 는 쪽 머리의 문단 앞 간격만큼 0 보다 클 수 있어(이 문서 300)
+            // 단일 단 `nv == 0` 규칙(#418, 나뉜 표 뒤 문단용)을 쓰지 않고 저장 줄 순서를 본다.
+            let empty_first_vpos = para
+                .line_segs
+                .iter()
+                .find(|seg| !is_synthetic_line_seg(seg))
+                .map(|seg| seg.vertical_pos);
+            let prev_last_vpos = para_idx
+                .checked_sub(1)
+                .and_then(|prev| {
+                    paragraphs[prev]
+                        .line_segs
+                        .iter()
+                        .rev()
+                        .find(|seg| !is_synthetic_line_seg(seg))
+                })
+                .map(|seg| seg.vertical_pos);
+            let empty_tail_stored_on_next_page = st.col_count == 1
+                && matches!((empty_first_vpos, prev_last_vpos), (Some(nv), Some(cl)) if nv < cl && cl > 5000)
+                && !stored_tail_boundary_invalidated_at_current_flow(
+                    st, paragraphs, para_idx, styles,
+                );
+            if next_force_break
+                && is_curr_empty
+                && empty_tail_placement_is_stored
+                && !empty_tail_stored_on_next_page
+            {
                 // empty paragraph 의 예상 height = first line_seg 의 lh + ls
                 let empty_h_px = para
                     .line_segs
@@ -351,11 +520,14 @@ impl TypesetEngine {
                     // 어긋났다(rhwp_pNone). 한컴은 이 빈 문단을 현재 page 하단의 빈 줄로
                     // 흡수(위 주석)하므로, drop 대신 현재 페이지에 0-높이로 흡수 기록한다.
                     // 페이지를 advance 하지 않으므로 단독 page 회귀(sample18 등)는 없다.
-                    st.hide_empty_paragraph(para_idx);
-                    st.append_item(PageItem::FullParagraph {
-                        para_index: para_idx,
-                    });
-                    return true;
+                    st.hide_empty_paragraph_with_storage(para_idx, storage)?;
+                    st.append_item_with_storage(
+                        PageItem::FullParagraph {
+                            para_index: para_idx,
+                        },
+                        storage,
+                    )?;
+                    return Ok(true);
                 }
                 // fit 가능 — 정상 emit (기존 동작)
             }
@@ -409,7 +581,7 @@ impl TypesetEngine {
                 .unwrap_or(0.0);
             let avail = st.available_height() - st.current_height;
             if empty_h_px > avail {
-                return true;
+                return Ok(true);
             }
         }
 
@@ -435,7 +607,7 @@ impl TypesetEngine {
                         start_line: 0,
                         end_line: usize::MAX,
                     });
-                    return true;
+                    return Ok(true);
                 }
                 st.finish_behind_float_absorption();
             } else {
@@ -443,6 +615,6 @@ impl TypesetEngine {
             }
         }
 
-        false
+        Ok(false)
     }
 }
