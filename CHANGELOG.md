@@ -5,6 +5,7 @@
 ### Changed
 
 - Resynced the vendored `rhwp` subset to v0.9.3. SVG/PDF output can differ slightly from 0.2.0 in layout details, and `rhwp_version` in text extraction provenance is now `0.9.3`.
+- Stopped building wheels for Intel Macs (`x86_64-apple-darwin`). Releases after 0.2.0 ship macOS wheels for Apple silicon only; on an Intel Mac, `pip install` builds from the source distribution and needs a Rust toolchain.
 
 ### Fixed
 
