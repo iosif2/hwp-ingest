@@ -24,6 +24,20 @@ const SYSTEM_FONTCONFIG_FILES: [&str; 3] = [
     "/usr/local/etc/fonts/fonts.conf",
 ];
 
+/// Pango reads this variable to choose the font backend that `rsvg-convert` draws text with.
+const PANGO_BACKEND_VARIABLE: &str = "PANGOCAIRO_BACKEND";
+const PANGO_FONTCONFIG_BACKEND: &str = "fc";
+
+/// Whether the generated fontconfig file needs Pango switched to its fontconfig backend.
+///
+/// On macOS Pango picks fonts through CoreText by default and never reads `FONTCONFIG_FILE`, so
+/// the caller's font directories and the fallback font would be ignored. Linux only has the
+/// fontconfig backend, and Windows is left alone because its builds are not verified here. A
+/// backend the caller chose themselves is kept.
+fn selects_fontconfig_backend(caller_backend: Option<&OsStr>) -> bool {
+    cfg!(target_os = "macos") && caller_backend.is_none()
+}
+
 /// Fonts the PDF backend may use besides the ones installed on the system.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PdfFontOptions {
@@ -193,6 +207,9 @@ fn svgs_to_pdf_with_program(
     if let Some(fontconfig) = prepare_fontconfig(&workspace.path, fonts, caller_fontconfig) {
         // Only this child process sees the generated configuration.
         command.env("FONTCONFIG_FILE", fontconfig);
+        if selects_fontconfig_backend(env::var_os(PANGO_BACKEND_VARIABLE).as_deref()) {
+            command.env(PANGO_BACKEND_VARIABLE, PANGO_FONTCONFIG_BACKEND);
+        }
     }
     let output = command.output().map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
@@ -403,6 +420,12 @@ mod tests {
         assert!(!dir.join("fonts.conf").exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fontconfig_backend_is_selected_only_on_macos_and_only_by_default() {
+        assert_eq!(selects_fontconfig_backend(None), cfg!(target_os = "macos"));
+        assert!(!selects_fontconfig_backend(Some(OsStr::new("coretext"))));
     }
 
     #[test]

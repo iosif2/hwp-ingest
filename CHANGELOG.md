@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- On macOS, `font_dirs` and the bundled fallback font now take effect in PDF output. `rsvg-convert` picked fonts through CoreText there and ignored them. PDF conversion now runs it with `PANGOCAIRO_BACKEND=fc`, so some documents embed different fonts than before on macOS; set `PANGOCAIRO_BACKEND=coretext` to keep the old font selection.
+
 ## 0.2.0
 
 ### Added
