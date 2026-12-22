@@ -72,7 +72,7 @@ jobs:
             target: x86_64-apple-darwin
             smoke: true
           - name: macos-aarch64
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
             smoke: true
           - name: windows-x86_64
