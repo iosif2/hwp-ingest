@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Stopped building wheels for Intel Macs (`x86_64-apple-darwin`). Releases after 0.2.0 ship macOS wheels for Apple silicon only; on an Intel Mac, `pip install` builds from the source distribution and needs a Rust toolchain.
+
 ## 0.2.0
 
 ### Added
